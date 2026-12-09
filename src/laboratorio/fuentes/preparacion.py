@@ -40,9 +40,9 @@ def particionar_serie(
     if faltantes:
         raise ValueError(f"Faltan las columnas declaradas ({', '.join(faltantes)}).")
 
-    fechas = _indice_temporal(pd.Index(tabla[columna_fecha])).tz_convert("UTC")
+    fechas = validar_indice_temporal(pd.Index(tabla[columna_fecha])).tz_convert("UTC")
     objetivo = tabla[columna_objetivo]
-    _validar_objetivo(objetivo)
+    validar_objetivo_numerico(objetivo)
 
     inicio_prueba = len(fechas) - horizonte
     if corte is not None:
@@ -73,15 +73,15 @@ def construir_rezagos(
     if len(entrenamiento) <= rezagos:
         raise ValueError("El entrenamiento debe tener más observaciones que rezagos.")
 
-    _indice_temporal(entrenamiento.index)
-    _validar_objetivo(entrenamiento)
+    validar_indice_temporal(entrenamiento.index)
+    validar_objetivo_numerico(entrenamiento)
     # El tipo entero anulable conserva la precisión con los huecos iniciales de shift.
     serie = entrenamiento.convert_dtypes() if is_integer_dtype(entrenamiento.dtype) else entrenamiento
     matriz = pd.DataFrame({f"rezago_{paso}": serie.shift(paso) for paso in range(1, rezagos + 1)})
     return matriz.iloc[rezagos:].copy(), entrenamiento.iloc[rezagos:].copy()
 
 
-def _indice_temporal(indice: pd.Index) -> pd.DatetimeIndex:
+def validar_indice_temporal(indice: pd.Index) -> pd.DatetimeIndex:
     if not isinstance(indice, pd.DatetimeIndex) or indice.tz is None:
         raise ValueError("Las fechas deben estar convertidas y tener zona horaria.")
     if indice.hasnans or not indice.is_unique or not indice.is_monotonic_increasing:
@@ -89,7 +89,7 @@ def _indice_temporal(indice: pd.Index) -> pd.DatetimeIndex:
     return indice
 
 
-def _validar_objetivo(objetivo: pd.Series) -> None:
+def validar_objetivo_numerico(objetivo: pd.Series) -> None:
     tipo = objetivo.dtype
     if not is_numeric_dtype(tipo) or is_bool_dtype(tipo) or is_complex_dtype(tipo):
         raise ValueError("La columna objetivo debe contener números reales.")

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from laboratorio.modelos.contrato import AdaptadorModelo, CapacidadesModelo
 from laboratorio.modelos.manifiesto import ManifiestoModelo, leer_manifiesto
+from laboratorio.modelos.registro import ADAPTADORES
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,9 +32,10 @@ class CatalogoModelos:
 
 
 def cargar_catalogo(
-    directorio: Path, adaptadores: Mapping[str, type[AdaptadorModelo]],
+    directorio: Path, adaptadores: Mapping[str, type[AdaptadorModelo]] | None = None,
 ) -> CatalogoModelos:
     """Relee los JSON del directorio y resuelve los adaptadores contra el registro dado."""
+    registro = ADAPTADORES if adaptadores is None else adaptadores
     leidos = []
     incidencias = []
     for ruta in sorted(directorio.iterdir(), key=lambda archivo: archivo.name):
@@ -50,7 +52,7 @@ def cargar_catalogo(
         if repeticiones[manifiesto.id] > 1:
             incidencias.append(IncidenciaCatalogo(ruta.name, f"Identificador duplicado ({manifiesto.id})."))
             continue
-        modelos.append(_vincular_adaptador(manifiesto, adaptadores.get(manifiesto.id_adaptador)))
+        modelos.append(_vincular_adaptador(manifiesto, registro.get(manifiesto.id_adaptador)))
     return CatalogoModelos(tuple(modelos), tuple(incidencias))
 
 
