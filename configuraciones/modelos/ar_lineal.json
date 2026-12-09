@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "ar_lineal",
+  "name": "Autorregresión lineal",
+  "adapter_id": "ar_lineal",
+  "parameters": [
+    {
+      "name": "rezagos",
+      "type": "int",
+      "default": 1,
+      "min": 1
+    }
+  ]
+}
