@@ -1,0 +1,270 @@
+"""Registro local de ejecuciones y repetición con verificación de datos."""
+
+from csv import Error as ErrorCSV
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import UUID, uuid4
+
+from laboratorio.evaluacion.metricas import MetricasPronostico
+from laboratorio.evaluacion.motor import ResultadoExperimento, ResultadoModelo, TiemposModelo, ejecutar_experimento
+from laboratorio.evaluacion.serializacion import (
+    configuracion_json, pronosticos_csv, reconstruir_configuracion, reconstruir_series,
+)
+from laboratorio.evaluacion.trazabilidad import EntornoEjecucion, capturar_entorno, diferencias_entorno
+from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, leer_btcusdt_t01
+from laboratorio.fuentes.lectura import leer_tabla
+from laboratorio.modelos.catalogo import cargar_catalogo
+
+RUTA_EJECUCIONES = Path("data/ejecuciones")
+VERSION_ESQUEMA = 1
+ARTEFACTOS = ("config.json", "environment.json", "predictions.csv", "results.json")
+
+
+class ErrorRegistro(ValueError):
+    """La ejecución no pudo guardarse, cargarse o reconstruirse."""
+
+
+@dataclass(frozen=True, slots=True)
+class EjecucionRegistrada:
+    run_id: str
+    parent_run_id: str | None
+    creada_utc: str
+    resultado: ResultadoExperimento
+    entorno: EntornoEjecucion
+    cambios_entorno: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResumenEjecucion:
+    run_id: str
+    creada_utc: datetime | None
+    estado: str
+
+
+def listar_ejecuciones(directorio: Path) -> tuple[ResumenEjecucion, ...]:
+    """Lee los manifiestos locales y ordena las ejecuciones de más reciente a más antigua."""
+    try:
+        carpetas = list(directorio.iterdir())
+    except FileNotFoundError:
+        return ()
+    except OSError as error:
+        raise ErrorRegistro("No se pudo leer el historial local de ejecuciones.") from error
+
+    ejecuciones = []
+    for carpeta in carpetas:
+        if not carpeta.is_dir():
+            continue
+        try:
+            _validar_id(carpeta.name)
+        except ErrorRegistro:
+            continue
+        ejecuciones.append(_resumir_ejecucion(carpeta))
+    sin_fecha = datetime.min.replace(tzinfo=UTC)
+    return tuple(sorted(ejecuciones, key=lambda ejecucion: (ejecucion.creada_utc or sin_fecha, ejecucion.run_id), reverse=True))
+
+
+def _resumir_ejecucion(carpeta: Path) -> ResumenEjecucion:
+    try:
+        manifiesto = _leer_manifiesto(carpeta)
+        fecha = datetime.fromisoformat(manifiesto["creada_utc"])
+        estado = manifiesto["estado"]
+        if fecha.tzinfo is None or estado not in ("complete", "incomplete"):
+            raise ValueError("Fecha o estado inválido.")
+        return ResumenEjecucion(carpeta.name, fecha.astimezone(UTC), estado)
+    except FileNotFoundError:
+        return ResumenEjecucion(carpeta.name, None, "incomplete")
+    except (OSError, ValueError, KeyError, TypeError):
+        return ResumenEjecucion(carpeta.name, None, "unavailable")
+
+
+def guardar_ejecucion(resultado: ResultadoExperimento, directorio: Path, *, raiz_proyecto: Path) -> EjecucionRegistrada:
+    """Conserva el resultado y su procedencia en una carpeta local con ID propio."""
+    return _guardar(resultado, directorio, capturar_entorno(raiz_proyecto, resultado))
+
+
+def _guardar(
+    resultado: ResultadoExperimento, directorio: Path, entorno: EntornoEjecucion,
+    *, parent_run_id: str | None = None, cambios_entorno: tuple[str, ...] = (),
+) -> EjecucionRegistrada:
+    try:
+        directorio.mkdir(parents=True, exist_ok=True)
+        run_id, carpeta = _reservar_carpeta(directorio)
+    except OSError as error:
+        raise ErrorRegistro("No se pudo crear la carpeta del registro local de ejecuciones.") from error
+
+    creada = datetime.now(UTC).isoformat()
+    manifiesto = {"schema_version": VERSION_ESQUEMA, "run_id": run_id, "parent_run_id": parent_run_id,
+                  "creada_utc": creada, "estado": "incomplete", "cambios_entorno": cambios_entorno, "artefactos": {}}
+    try:
+        _publicar_manifiesto(carpeta, manifiesto)
+        artefactos = {
+            "config.json": _json(configuracion_json(resultado.configuracion)),
+            "environment.json": _json(asdict(entorno)),
+            "predictions.csv": pronosticos_csv(resultado),
+            "results.json": _json(_resultados_json(resultado)),
+        }
+        hashes = {}
+        for nombre, contenido in artefactos.items():
+            (carpeta / nombre).write_bytes(contenido)
+            hashes[nombre] = sha256(contenido).hexdigest()
+        _publicar_manifiesto(carpeta, {**manifiesto, "estado": "complete", "artefactos": hashes})
+    except (OSError, ValueError, TypeError) as error:
+        raise ErrorRegistro(f"El registro de {run_id} quedó incompleto.") from error
+    return EjecucionRegistrada(run_id, parent_run_id, creada, resultado, entorno, cambios_entorno)
+
+
+def _reservar_carpeta(directorio: Path) -> tuple[str, Path]:
+    for _ in range(8):
+        run_id = uuid4().hex
+        carpeta = directorio / run_id
+        try:
+            carpeta.mkdir()
+        except FileExistsError:
+            continue
+        return run_id, carpeta
+    raise ErrorRegistro("No se pudo reservar un identificador nuevo para la ejecución.")
+
+
+def _json(datos: dict) -> bytes:
+    return (json.dumps(datos, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _publicar_manifiesto(carpeta: Path, manifiesto: dict) -> None:
+    contenido = _json(manifiesto)
+    archivo = NamedTemporaryFile(dir=carpeta, prefix="manifest-", suffix=".tmp", delete=False)
+    temporal = Path(archivo.name)
+    try:
+        with archivo:
+            archivo.write(contenido)
+        temporal.replace(carpeta / "manifest.json")
+    finally:
+        temporal.unlink(missing_ok=True)
+
+
+def _resultados_json(resultado: ResultadoExperimento) -> dict:
+    return {
+        "filas_entrenamiento": resultado.filas_entrenamiento,
+        "preparacion_datos_segundos": resultado.preparacion_datos_segundos,
+        "modelos": [
+            {"id": modelo.modelo.manifiesto.id, "estado": modelo.estado, "motivo": modelo.motivo,
+             "metricas": asdict(modelo.metricas) if modelo.metricas else None, "tiempos": asdict(modelo.tiempos)}
+            for modelo in resultado.modelos
+        ],
+    }
+
+
+def _validar_id(run_id: str) -> None:
+    try:
+        valido = UUID(run_id).hex == run_id
+    except (TypeError, ValueError, AttributeError):
+        valido = False
+    if not valido:
+        raise ErrorRegistro("El identificador de ejecución no es válido.")
+
+
+def _rechazar_constante(texto: str) -> None:
+    raise ValueError(f"El registro contiene un número no finito ({texto}).")
+
+
+def _leer_json(contenido: bytes) -> dict:
+    datos = json.loads(contenido, parse_constant=_rechazar_constante)
+    if not isinstance(datos, dict):
+        raise ValueError("Se esperaba un objeto JSON.")
+    return datos
+
+
+def _leer_manifiesto(carpeta: Path) -> dict:
+    manifiesto = _leer_json((carpeta / "manifest.json").read_bytes())
+    version = manifiesto["schema_version"]
+    if manifiesto["run_id"] != carpeta.name or type(version) is not int or version != VERSION_ESQUEMA:
+        raise ErrorRegistro("El identificador o la versión de esquema del registro es incompatible.")
+    return manifiesto
+
+
+def cargar_ejecucion(run_id: str, directorio: Path) -> EjecucionRegistrada:
+    """Recupera una corrida completa después de verificar su esquema y sus archivos."""
+    _validar_id(run_id)
+    carpeta = directorio / run_id
+    try:
+        manifiesto = _leer_manifiesto(carpeta)
+        if manifiesto["estado"] != "complete":
+            raise ErrorRegistro("La ejecución tiene un registro incompleto.")
+        padre = manifiesto["parent_run_id"]
+        if padre is not None:
+            _validar_id(padre)
+        hashes = manifiesto["artefactos"]
+        if set(hashes) != set(ARTEFACTOS):
+            raise ErrorRegistro("El registro no contiene los artefactos esperados.")
+        artefactos = {}
+        for nombre in ARTEFACTOS:
+            contenido = (carpeta / nombre).read_bytes()
+            if sha256(contenido).hexdigest() != hashes[nombre]:
+                raise ErrorRegistro(f"El archivo {nombre} fue alterado o está dañado.")
+            artefactos[nombre] = contenido
+        entorno_json = _leer_json(artefactos["environment.json"])
+        entorno_json["dependencias"] = tuple(tuple(par) for par in entorno_json["dependencias"])
+        entorno = EntornoEjecucion(**entorno_json)
+        resultado = _cargar_resultado(artefactos, entorno)
+        return EjecucionRegistrada(run_id, padre, manifiesto["creada_utc"], resultado, entorno,
+                                   tuple(manifiesto["cambios_entorno"]))
+    except ErrorRegistro:
+        raise
+    except FileNotFoundError as error:
+        raise ErrorRegistro("La ejecución no existe o falta uno de sus archivos.") from error
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ErrorCSV) as error:
+        raise ErrorRegistro("El registro está dañado o no cumple el esquema de la ejecución.") from error
+
+
+def _cargar_resultado(artefactos: dict[str, bytes], entorno: EntornoEjecucion) -> ResultadoExperimento:
+    configuracion = reconstruir_configuracion(_leer_json(artefactos["config.json"]))
+    observado, pronosticos = reconstruir_series(artefactos["predictions.csv"], configuracion)
+    datos = _leer_json(artefactos["results.json"])
+    if [fila["id"] for fila in datos["modelos"]] != [modelo.manifiesto.id for modelo in configuracion.modelos]:
+        raise ValueError("Los resultados no coinciden con los modelos configurados.")
+    modelos = []
+    for fila, modelo in zip(datos["modelos"], configuracion.modelos, strict=True):
+        estado = fila["estado"]
+        if estado not in {"success", "failed", "skipped"}:
+            raise ValueError("Estado de modelo inválido.")
+        pronostico = pronosticos[fila["id"]]
+        metricas = MetricasPronostico(**fila["metricas"]) if fila["metricas"] is not None else None
+        if (pronostico is not None, metricas is not None) != (estado == "success", estado == "success"):
+            raise ValueError("Los pronósticos y métricas no coinciden con el estado del modelo.")
+        modelos.append(ResultadoModelo(modelo, estado, TiemposModelo(**fila["tiempos"]), pronostico, metricas, fila["motivo"]))
+    return ResultadoExperimento(
+        configuracion=configuracion, observado=observado, modelos=tuple(modelos),
+        filas_entrenamiento=datos["filas_entrenamiento"], preparacion_datos_segundos=datos["preparacion_datos_segundos"],
+        sistema_operativo=entorno.sistema_operativo, arquitectura=entorno.arquitectura,
+        procesador=entorno.procesador, dispositivo=entorno.dispositivo,
+    )
+
+
+def repetir_ejecucion(
+    run_id: str, directorio: Path, *, raiz_proyecto: Path, archivo_original: bytes | None = None,
+) -> EjecucionRegistrada:
+    """Verifica los originales y llama al mismo motor antes de registrar la nueva corrida."""
+    anterior = cargar_ejecucion(run_id, directorio)
+    configuracion = anterior.resultado.configuracion
+    try:
+        if configuracion.fuente == "btcusdt_t01":
+            lectura = leer_btcusdt_t01(raiz_proyecto / RUTA_BTCUSDT_T01)
+        else:
+            if archivo_original is None:
+                raise ErrorRegistro("Adjunta el archivo original para repetir esta ejecución.")
+            if sha256(archivo_original).hexdigest() != configuracion.sha256:
+                raise ErrorRegistro("El archivo adjunto no coincide con el SHA-256 del original.")
+            lectura = leer_tabla(archivo_original, configuracion.formato, configuracion.opciones_lectura,
+                                 nombre=configuracion.nombre)
+        catalogo = cargar_catalogo(raiz_proyecto / "configuraciones" / "modelos")
+        resultado = ejecutar_experimento(configuracion, lectura, catalogo)
+    except ErrorRegistro:
+        raise
+    except (OSError, ValueError) as error:
+        raise ErrorRegistro(f"No se pudo repetir la ejecución. {error}") from error
+    entorno = capturar_entorno(raiz_proyecto, resultado)
+    cambios = diferencias_entorno(anterior.entorno, entorno)
+    return _guardar(resultado, directorio, entorno, parent_run_id=run_id, cambios_entorno=cambios)

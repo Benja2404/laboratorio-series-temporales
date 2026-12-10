@@ -72,7 +72,11 @@ def leer_manifiesto(ruta: Path) -> ManifiestoModelo:
             )
         except RecursionError as error:
             raise ErrorManifiesto("El manifiesto contiene demasiados niveles de anidamiento.") from error
+    return interpretar_manifiesto(contenido)
 
+
+def interpretar_manifiesto(contenido: object) -> ManifiestoModelo:
+    """Valida un manifiesto leído del catálogo o del registro de una ejecución."""
     datos = _campos(contenido, {"schema_version", "id", "name", "adapter_id"}, {"parameters"}, "Manifiesto")
     if type(datos["schema_version"]) is not int or datos["schema_version"] != 1:
         raise ErrorManifiesto("La versión admitida del esquema es 1 (schema_version).")
