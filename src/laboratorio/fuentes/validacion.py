@@ -5,6 +5,9 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from pandas.api.types import is_bool_dtype, is_complex_dtype
+
+type UnidadFecha = Literal["s", "ms", "us", "ns"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +33,7 @@ def validar_serie(
     columna_fecha: str,
     columna_objetivo: str,
     formato_fecha: str = "ISO8601",
-    unidad_fecha: Literal["s", "ms", "us", "ns"] | None = None,
+    unidad_fecha: UnidadFecha | None = None,
     zona_horaria: str = "UTC",
     calendario: pd.DatetimeIndex | None = None,
 ) -> ValidacionSerie:
@@ -55,7 +58,10 @@ def validar_serie(
     fechas = _convertir_fechas(tabla[columna_fecha], formato_fecha, unidad_fecha, zona_horaria)
     objetivo = pd.to_numeric(tabla[columna_objetivo], errors="coerce")
     fechas_invalidas = fechas.isna()
-    objetivo_invalido = ~(objetivo.notna() & objetivo.between(float("-inf"), float("inf"), inclusive="neither"))
+    if is_bool_dtype(objetivo.dtype) or is_complex_dtype(objetivo.dtype):
+        objetivo_invalido = pd.Series(True, index=objetivo.index)
+    else:
+        objetivo_invalido = ~(objetivo.notna() & objetivo.between(float("-inf"), float("inf"), inclusive="neither"))
     fechas_presentes = pd.DatetimeIndex(fechas.dropna())
     duplicadas = fechas_presentes[fechas_presentes.duplicated()]
     incidencias = [
@@ -86,7 +92,7 @@ def validar_serie(
 def _convertir_fechas(
     columna: pd.Series,
     formato: str,
-    unidad: Literal["s", "ms", "us", "ns"] | None,
+    unidad: UnidadFecha | None,
     zona_horaria: str,
 ) -> pd.Series:
     if unidad is not None:

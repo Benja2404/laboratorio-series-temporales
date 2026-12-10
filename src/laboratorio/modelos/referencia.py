@@ -57,11 +57,8 @@ class AutorregresionLineal:
         parametros: Mapping[str, ValorParametro],
     ) -> None:
         self._ajuste = None
-        rezagos = _rezagos(parametros)
         serie = _seleccionar_objetivo(entrenamiento, objetivo)
-        minimo = 2 * rezagos + 1
-        if len(serie) < minimo:
-            raise ValueError(f"AR({rezagos}) requiere al menos {minimo} observaciones de entrenamiento.")
+        rezagos = validar_historial_autorregresivo(len(serie), parametros)
 
         entradas, respuestas = construir_rezagos(serie, rezagos=rezagos)
         x = entradas.to_numpy(dtype=np.float64)
@@ -112,6 +109,15 @@ class AutorregresionLineal:
                 valores.append(prediccion)
                 ventana.appendleft(prediccion)
         return pd.Series(valores, index=fechas_futuras, name=objetivo, dtype=float)
+
+
+def validar_historial_autorregresivo(filas: int, parametros: Mapping[str, ValorParametro]) -> int:
+    """Comprueba el mínimo necesario para ajustar p pendientes y un intercepto."""
+    rezagos = _rezagos(parametros)
+    minimo = 2 * rezagos + 1
+    if filas < minimo:
+        raise ValueError(f"AR({rezagos}) requiere al menos {minimo} observaciones de entrenamiento.")
+    return rezagos
 
 
 def _rezagos(parametros: Mapping[str, ValorParametro]) -> int:

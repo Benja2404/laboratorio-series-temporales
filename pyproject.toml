@@ -7,7 +7,7 @@ name = "laboratorio-series-temporales"
 version = "0.1.0"
 description = "Laboratorio virtual para evaluar modelos de predicción de series temporales"
 requires-python = ">=3.12,<3.13"
-dependencies = ["openpyxl", "pandas", "streamlit"]
+dependencies = ["numpy", "openpyxl", "pandas", "streamlit"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

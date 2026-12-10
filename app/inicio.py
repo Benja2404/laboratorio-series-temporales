@@ -8,7 +8,7 @@ import streamlit as st
 def mostrar_inicio() -> None:
     st.title("Laboratorio de series temporales")
     st.write("Entorno experimental para comparar pronósticos y reproducir evaluaciones.")
-    st.info("La aplicación está disponible. La carga de series se habilitará en el siguiente incremento.")
+    st.page_link("panel.py", label="Abrir laboratorio", icon=":material/arrow_forward:")
 
 
 def mostrar_entorno() -> None:
@@ -24,6 +24,7 @@ def ejecutar_aplicacion() -> None:
     st.set_page_config(page_title="Laboratorio de series temporales", layout="wide")
     paginas = [
         st.Page(mostrar_inicio, title="Inicio", icon=":material/home:", default=True),
+        st.Page("panel.py", title="Laboratorio", icon=":material/science:", url_path="laboratorio"),
         st.Page(mostrar_entorno, title="Entorno", icon=":material/settings:", url_path="entorno"),
     ]
     st.navigation(paginas, position="top").run()

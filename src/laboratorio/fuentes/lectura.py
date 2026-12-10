@@ -66,6 +66,15 @@ def leer_tabla(
     return LecturaTabla(tabla, formato, sha256(contenido).hexdigest(), opciones, nombre)
 
 
+def listar_hojas_excel(contenido: bytes) -> tuple[str, ...]:
+    """Devuelve las hojas del XLSX sin cargar sus tablas."""
+    try:
+        with pd.ExcelFile(BytesIO(contenido), engine="openpyxl") as libro:
+            return tuple(libro.sheet_names)
+    except (ValueError, LookupError, BadZipFile, InvalidFileException, ParseError) as error:
+        raise ErrorLectura(f"No se pudo abrir el libro XLSX. {error}") from error
+
+
 def _leer_delimitado(contenido: bytes, opciones: OpcionesLectura) -> pd.DataFrame:
     if len(opciones.separador) != 1 or opciones.separador == opciones.decimal:
         raise ErrorLectura("El separador debe ser un carácter distinto del decimal.")
