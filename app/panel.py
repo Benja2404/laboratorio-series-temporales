@@ -2,16 +2,30 @@
 
 from collections import Counter
 from collections.abc import Iterable
+from datetime import UTC
 from hashlib import sha256
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, FuenteExperimento, ModeloConfigurado
+from laboratorio.evaluacion.motor import ResultadoExperimento, ejecutar_experimento
+from laboratorio.evaluacion.registro import (
+    EjecucionRegistrada, ErrorRegistro, ResumenEjecucion, RUTA_EJECUCIONES, cargar_ejecucion,
+    guardar_ejecucion, listar_ejecuciones,
+)
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, calendario_btcusdt_t01, leer_btcusdt_t01
-from laboratorio.fuentes.lectura import ErrorLectura, LecturaTabla, OpcionesLectura, leer_tabla, listar_hojas_excel
+from laboratorio.fuentes.inferencia import (
+    FORMATOS_FECHA, NOMBRES_FECHA, NOMBRES_OBJETIVO, columna_numerica, formatos_fecha_probables,
+    primera_hoja_de_serie, simbolos_decimales, tiene_encabezado, unidad_epoch_probable,
+)
+from laboratorio.fuentes.lectura import (
+    ErrorLectura, LecturaTabla, OpcionesLectura, detectar_codificacion, detectar_separador, leer_tabla,
+    muestrear_delimitado, muestrear_hojas_excel,
+)
 from laboratorio.fuentes.preparacion import ParticionTemporal, particionar_serie
 from laboratorio.fuentes.validacion import UnidadFecha, ValidacionSerie, validar_serie
 from laboratorio.modelos.catalogo import ModeloCatalogado, cargar_catalogo
@@ -22,11 +36,11 @@ from laboratorio.modelos.referencia import AutorregresionLineal, validar_histori
 RAIZ = Path(__file__).resolve().parents[1]
 RUTA_CATALOGO = RAIZ / "configuraciones" / "modelos"
 CLAVE_CONFIRMACION = "configuracion_experimento"
+CLAVE_RESULTADO = "resultado_experimento"
+CLAVE_EJECUCION = "ejecucion_registrada"
 ETIQUETA_ARCHIVO = "Archivo local"
 ETIQUETA_BTCUSDT = "BTCUSDT · T01"
-FORMATOS_FECHA = {
-    "ISO 8601": "ISO8601", "DD/MM/AAAA": "%d/%m/%Y", "AAAA/MM/DD": "%Y/%m/%d", "Unix / Epoch": "ISO8601",
-}
+SEPARADORES = {"Coma": ",", "Punto y coma": ";", "Tabulador": "\t", "Barra vertical": "|"}
 UNIDADES_FECHA: dict[str, UnidadFecha] = {
     "Segundos": "s", "Milisegundos": "ms", "Microsegundos": "us", "Nanosegundos": "ns",
 }
@@ -65,26 +79,56 @@ def seleccionar_formato(contenido: bytes, formato: str, clave: str) -> OpcionesL
     separador = ","
     codificacion = "utf-8-sig"
     if formato == "xlsx":
-        hojas = listar_hojas_excel(contenido)
+        hojas = muestrear_hojas_excel(contenido)
         if not hojas:
             raise ErrorLectura("El libro XLSX debe contener al menos una hoja de cálculo.")
-        hoja = st.selectbox("Hoja", hojas, key=f"hoja-{clave}")
+        sugerida = primera_hoja_de_serie(hojas)
+        hoja = st.selectbox("Hoja", list(hojas), index=list(hojas).index(sugerida), key=f"hoja-{clave}")
+        muestra = hojas[hoja]
     else:
-        separadores = {"Coma": ",", "Punto y coma": ";", "Tabulador": "\t", "Barra vertical": "|"}
-        opcion = st.selectbox("Separador", list(separadores), index=2 if formato == "txt" else 0, key=f"separador-{clave}")
-        separador = separadores[opcion]
-        codificacion = st.selectbox("Codificación", ("utf-8-sig", "cp1252", "latin-1"), key=f"codificacion-{clave}")
-    decimal = st.selectbox("Separador decimal", (".", ","), key=f"decimal-{clave}")
+        opcion = st.selectbox(
+            "Separador", ("Automático", *SEPARADORES), key=f"separador-{clave}",
+            help="Carácter que divide las columnas del archivo. Usa el modo manual si necesitas indicar un separador específico.",
+        )
+        opcion_codificacion = st.selectbox(
+            "Codificación", ("Automática", "utf-8-sig", "utf-16", "cp1252", "latin-1"), key=f"codificacion-{clave}",
+        )
+        codificacion = detectar_codificacion(contenido) if opcion_codificacion == "Automática" else opcion_codificacion
+    decimal = st.selectbox("Separador decimal", ("Automático", ".", ","), key=f"decimal-{clave}")
+    encabezado = st.selectbox("Encabezado", ("Automático", "Con encabezado", "Sin encabezado"), key=f"encabezado-{clave}")
+    if formato != "xlsx":
+        if opcion == "Automático":
+            separador = detectar_separador(contenido, SEPARADORES.values(), codificacion=codificacion)
+            etiqueta = next(nombre for nombre, valor in SEPARADORES.items() if valor == separador)
+            st.caption(f"Separador detectado: {etiqueta}.")
+        else:
+            separador = SEPARADORES[opcion]
+        muestra = muestrear_delimitado(contenido, separador, codificacion)
+
+    con_encabezado = tiene_encabezado(muestra) if encabezado == "Automático" else encabezado == "Con encabezado"
     columnas = None
-    if not st.checkbox("La primera fila contiene los nombres", value=True, key=f"encabezado-{clave}"):
-        nombres = st.text_input("Nombres de columnas separados por coma", key=f"nombres-{clave}")
+    if not con_encabezado:
+        predeterminados = ", ".join(f"Columna {indice + 1}" for indice in range(len(muestra.columns)))
+        nombres = st.text_input("Nombres de columnas separados por coma", value=predeterminados,
+                                key=f"nombres-{clave}-{hoja}-{separador}")
         columnas = tuple(nombre.strip() for nombre in nombres.split(","))
+
+    if decimal == "Automático":
+        datos = muestra.iloc[1:] if con_encabezado else muestra
+        simbolos = simbolos_decimales(datos)
+        if len(simbolos) > 1:
+            raise ErrorLectura("La muestra contiene números con punto decimal y otros con coma decimal. Elige el símbolo que usa el objetivo.")
+        decimal = next(iter(simbolos), ".")
+    if formato == "xlsx":
+        st.caption(f"Hoja: {hoja} · Decimal: {decimal}")
+    else:
+        st.caption(f"Codificación: {codificacion} · Decimal: {decimal}")
     return OpcionesLectura(separador, codificacion, decimal, hoja, columnas)
 
 
-def columna_por_defecto(columnas: list[str], nombres: tuple[str, ...]) -> int:
-    indices = {columna.strip().casefold(): indice for indice, columna in enumerate(columnas)}
-    return next((indices[nombre] for nombre in nombres if nombre in indices), 0)
+def columna_conocida(columnas: list[str], nombres: tuple[str, ...]) -> str | None:
+    por_nombre = {columna.strip().casefold(): columna for columna in columnas}
+    return next((por_nombre[nombre] for nombre in nombres if nombre in por_nombre), None)
 
 
 def etiquetas_columnas(columnas: Iterable[str]) -> dict[str, str]:
@@ -93,28 +137,82 @@ def etiquetas_columnas(columnas: Iterable[str]) -> dict[str, str]:
     return {columna: etiqueta if repeticiones[etiqueta] == 1 else columna for columna, etiqueta in etiquetas.items()}
 
 
+def seleccionar_variables(
+    tabla: pd.DataFrame, clave: str, btcusdt: bool,
+) -> tuple[str, str, str, UnidadFecha | None] | None:
+    columnas = list(tabla.columns)
+    etiquetas = etiquetas_columnas(columnas)
+    muestra = tabla.head(30)
+    formatos = {columna: formatos_fecha_probables(muestra[columna]) for columna in columnas}
+    fechas = [columna for columna in columnas if formatos[columna]]
+    fecha_sugerida = columna_conocida(columnas, NOMBRES_FECHA)
+    if fecha_sugerida is None and len(fechas) == 1:
+        fecha_sugerida = fechas[0]
+    fecha = st.selectbox("Columna de fecha", columnas, key=f"fecha-{clave}", format_func=etiquetas.__getitem__,
+                         index=columnas.index(fecha_sugerida) if fecha_sugerida else None,
+                         placeholder="Elige la columna con las fechas")
+    if fecha is None:
+        return None
+
+    objetivos = [columna for columna in columnas if columna != fecha]
+    numericas = [columna for columna in objetivos if columna_numerica(muestra[columna]) and not formatos[columna]]
+    objetivo_sugerido = columna_conocida(objetivos, NOMBRES_OBJETIVO)
+    if objetivo_sugerido is None and len(numericas) == 1:
+        objetivo_sugerido = numericas[0]
+    objetivo = st.selectbox("Variable objetivo", objetivos, key=f"objetivo-{clave}-{fecha}",
+                            format_func=etiquetas.__getitem__, placeholder="Elige la variable que quieres evaluar",
+                            index=objetivos.index(objetivo_sugerido) if objetivo_sugerido else None)
+    if objetivo is None:
+        return None
+
+    if btcusdt and fecha in {"fecha", "fecha_cierre"}:
+        st.caption("Formato de fecha: timestamp Unix en microsegundos.")
+        return fecha, objetivo, "ISO8601", "us"
+
+    unidad = unidad_epoch_probable(muestra[fecha]) if columna_conocida([fecha], NOMBRES_FECHA) else None
+    opciones = {**FORMATOS_FECHA, "Unix / Epoch": "ISO8601"}
+    if formatos[fecha]:
+        candidatos = formatos[fecha]
+        indice = list(FORMATOS_FECHA.values()).index(candidatos[0]) if len(candidatos) == 1 else None
+    else:
+        indice = list(opciones).index("Unix / Epoch") if unidad else 0
+    opcion = st.selectbox("Formato de fecha", list(opciones), index=indice, key=f"formato-fecha-{clave}-{fecha}",
+                          placeholder="Confirma el orden de día y mes")
+    if opcion is None:
+        st.info("Las fechas admiten más de una interpretación. Confirma el orden de día y mes.")
+        return None
+    if opcion == "Unix / Epoch":
+        indice_unidad = list(UNIDADES_FECHA.values()).index(unidad) if unidad else 0
+        unidad = UNIDADES_FECHA[st.selectbox("Unidad del timestamp", list(UNIDADES_FECHA), index=indice_unidad,
+                                           key=f"unidad-{clave}-{fecha}")]
+    else:
+        unidad = None
+    st.caption("Las fechas del panel se muestran en UTC.")
+    return fecha, objetivo, opciones[opcion], unidad
+
+
 def ajustar_parametro(parametro: ParametroModelo, clave: str) -> ValorParametro:
-    nombre = parametro.nombre
+    etiqueta = "Rezagos" if parametro.nombre == "rezagos" else parametro.nombre
     valor = parametro.predeterminado
     if parametro.tipo == "bool":
-        return st.checkbox(nombre, value=valor, key=clave)
+        return st.checkbox(etiqueta, value=valor, key=clave)
     if parametro.tipo == "enum":
-        return st.selectbox(nombre, parametro.opciones, index=parametro.opciones.index(valor), key=clave)
+        return st.selectbox(etiqueta, parametro.opciones, index=parametro.opciones.index(valor), key=clave)
     if parametro.tipo == "str":
-        return st.text_input(nombre, value=valor, key=clave)
+        return st.text_input(etiqueta, value=valor, key=clave)
 
     # Los controles numéricos del navegador representan enteros exactos hasta 2**53 - 1.
     if parametro.tipo == "int" and any(
         numero is not None and abs(numero) >= 2**53
         for numero in (valor, parametro.minimo, parametro.maximo)
     ):
-        texto = st.text_input(nombre, value=str(valor), key=clave)
+        texto = st.text_input(etiqueta, value=str(valor), key=clave)
         try:
             return int(texto)
         except ValueError as error:
-            raise ValueError(f"Introduce un número entero en '{nombre}'.") from error
+            raise ValueError(f"Introduce un número entero en '{etiqueta}'.") from error
     paso = 1 if parametro.tipo == "int" else 0.01
-    return st.number_input(nombre, min_value=parametro.minimo, max_value=parametro.maximo,
+    return st.number_input(etiqueta, min_value=parametro.minimo, max_value=parametro.maximo,
                            value=valor, step=paso, key=clave)
 
 
@@ -252,11 +350,17 @@ def mostrar_serie(tabla: pd.DataFrame, fecha: str, objetivo: str, particion: Par
             st.caption(f"Corte: {fecha_visible(particion.corte)} UTC · Prueba sombreada: {periodo} UTC")
 
 
+def invalidar_experimento() -> None:
+    st.session_state.pop(CLAVE_CONFIRMACION, None)
+    st.session_state.pop(CLAVE_RESULTADO, None)
+    st.session_state.pop(CLAVE_EJECUCION, None)
+
+
 def confirmar_configuracion(configuracion: ConfiguracionExperimento | None) -> None:
     anterior = st.session_state.get(CLAVE_CONFIRMACION)
     cambio = anterior is not None and anterior != configuracion
     if cambio:
-        st.session_state.pop(CLAVE_CONFIRMACION)
+        invalidar_experimento()
     with st.form("confirmacion_experimento", border=False):
         confirmar = st.form_submit_button(
             "Preparar experimento", type="primary", disabled=configuracion is None, key="preparar",
@@ -265,18 +369,69 @@ def confirmar_configuracion(configuracion: ConfiguracionExperimento | None) -> N
         st.session_state[CLAVE_CONFIRMACION] = configuracion
     if CLAVE_CONFIRMACION in st.session_state:
         st.success("Experimento preparado para esta sesión.")
-        st.caption("La evaluación y las métricas se habilitarán en T08.")
     elif cambio:
         st.info("La configuración cambió. Confirma la selección para preparar el experimento de nuevo.")
 
 
+def solicitar_comparacion(configuracion: ConfiguracionExperimento, lectura: LecturaTabla) -> None:
+    if not st.button("Ejecutar comparación", key="ejecutar_comparacion"):
+        return
+    st.session_state.pop(CLAVE_RESULTADO, None)
+    st.session_state.pop(CLAVE_EJECUCION, None)
+    try:
+        with st.spinner("Ejecutando la comparación…"):
+            catalogo = cargar_catalogo(RUTA_CATALOGO)
+            resultado = ejecutar_experimento(configuracion, lectura, catalogo)
+    except OSError:
+        st.error("No se pudo leer el catálogo de modelos. Actualiza el catálogo e inténtalo de nuevo.")
+        return
+    except ValueError as error:
+        st.error(str(error))
+        return
+
+    st.session_state[CLAVE_RESULTADO] = resultado
+    try:
+        ejecucion = guardar_ejecucion(resultado, RAIZ / RUTA_EJECUCIONES, raiz_proyecto=RAIZ)
+    except ErrorRegistro as error:
+        st.warning(str(error))
+    else:
+        st.session_state[CLAVE_EJECUCION] = ejecucion.run_id
+
+
+def mostrar_comparacion(resultado: ResultadoExperimento, *, run_id: str | None = None) -> None:
+    estados = {"success": "Evaluado", "failed": "Fallido", "skipped": "Omitido"}
+    filas = []
+    with st.container(border=True):
+        st.subheader("Comparación de modelos")
+        for modelo in resultado.modelos:
+            nombre = modelo.modelo.manifiesto.nombre
+            metricas = modelo.metricas
+            filas.append({
+                "Modelo": nombre,
+                "Estado": estados[modelo.estado],
+                "MAE": metricas.mae if metricas else None,
+                "RMSE": metricas.rmse if metricas else None,
+                "Ajuste (s)": modelo.tiempos.ajuste_segundos,
+                "Inferencia (s)": modelo.tiempos.inferencia_segundos,
+            })
+            if modelo.motivo:
+                st.warning(f"{nombre} · {modelo.motivo}")
+        st.dataframe(filas, hide_index=True, width="stretch")
+        st.caption(f"{len(resultado.observado)} observaciones de prueba · {resultado.dispositivo} · "
+                   f"Preparación de datos: {resultado.preparacion_datos_segundos:.4f} s")
+        if run_id:
+            st.caption(f"Ejecución guardada · {run_id}")
+
+
 def configurar_serie(fuente: FuenteExperimento, lectura: LecturaTabla, resultados: DeltaGenerator) -> None:
     columnas = list(lectura.tabla.columns)
-    etiquetas = etiquetas_columnas(columnas)
     clave = clave_de(fuente, lectura.nombre, lectura.sha256, lectura.opciones)
     btcusdt = fuente == "btcusdt_t01"
     if len(columnas) < 2:
-        st.warning("Selecciona un formato o archivo con al menos dos columnas para indicar la fecha y el objetivo.")
+        if lectura.formato in {"csv", "txt"}:
+            st.warning("Se leyó una sola columna. En Formato del archivo, vuelve a Automático o elige el separador del archivo.")
+        else:
+            st.warning("Elige una hoja con una columna de fecha y otra de objetivo.")
         with resultados:
             mostrar_calidad(lectura, None)
         confirmar_configuracion(None)
@@ -284,20 +439,14 @@ def configurar_serie(fuente: FuenteExperimento, lectura: LecturaTabla, resultado
 
     with st.container(border=True):
         st.subheader("Variables")
-        fecha = st.selectbox("Columna de fecha", columnas, key=f"fecha-{clave}", format_func=etiquetas.__getitem__,
-                             index=columna_por_defecto(columnas, ("fecha", "date", "datetime", "timestamp", "time")))
-        objetivos = [columna for columna in columnas if columna != fecha]
-        objetivo = st.selectbox("Variable objetivo", objetivos, key=f"objetivo-{clave}-{fecha}", format_func=etiquetas.__getitem__,
-                                index=columna_por_defecto(objetivos, ("close", "objetivo", "valor", "value", "y")))
-        unidad: UnidadFecha | None = "us" if btcusdt and fecha in {"fecha", "fecha_cierre"} else None
-        formato_fecha = "ISO8601"
-        if not btcusdt or unidad is None:
-            etiqueta = st.selectbox("Formato de fecha", list(FORMATOS_FECHA), key=f"formato-fecha-{clave}-{fecha}")
-            formato_fecha = FORMATOS_FECHA[etiqueta]
-            if etiqueta == "Unix / Epoch":
-                unidad = UNIDADES_FECHA[st.selectbox("Unidad del timestamp", list(UNIDADES_FECHA), key=f"unidad-{clave}-{fecha}")]
-        st.caption("Las fechas del panel se muestran en UTC.")
+        seleccion = seleccionar_variables(lectura.tabla, clave, btcusdt)
+    if seleccion is None:
+        confirmar_configuracion(None)
+        with resultados:
+            mostrar_calidad(lectura, None)
+        return
 
+    fecha, objetivo, formato_fecha, unidad = seleccion
     calendario = calendario_btcusdt_t01() if btcusdt else None
     validacion = validar_serie(lectura.tabla, columna_fecha=fecha, columna_objetivo=objetivo,
                              formato_fecha=formato_fecha, unidad_fecha=unidad, calendario=calendario)
@@ -312,9 +461,13 @@ def configurar_serie(fuente: FuenteExperimento, lectura: LecturaTabla, resultado
         particion, configuracion = configurar_experimento(fuente, lectura, tabla, fecha, objetivo, formato_fecha, unidad, clave)
 
     confirmar_configuracion(configuracion)
+    if configuracion is not None and st.session_state.get(CLAVE_CONFIRMACION) == configuracion:
+        solicitar_comparacion(configuracion, lectura)
     with resultados:
         if tabla is not None:
             mostrar_serie(tabla, fecha, objetivo, particion)
+        if resultado := st.session_state.get(CLAVE_RESULTADO):
+            mostrar_comparacion(resultado, run_id=st.session_state.get(CLAVE_EJECUCION))
         mostrar_calidad(lectura, validacion)
 
 
@@ -368,7 +521,7 @@ def configurar_experimento(
     )
 
 
-def mostrar_panel() -> None:
+def mostrar_experimento() -> None:
     st.title("Preparar experimento")
     controles, resultados = st.columns([1, 2], gap="large")
     with controles:
@@ -376,13 +529,116 @@ def mostrar_panel() -> None:
             st.subheader("Serie temporal")
             datos = leer_fuente()
         if datos is None:
-            st.session_state.pop(CLAVE_CONFIRMACION, None)
+            invalidar_experimento()
         else:
             configurar_serie(*datos, resultados)
     if datos is None:
         with resultados, st.container(border=True):
             st.subheader("Vista previa y corte")
             st.info("Selecciona una fuente y las columnas de fecha y objetivo para ver la serie.")
+
+
+def etiqueta_ejecucion(resumen: ResumenEjecucion) -> str:
+    estados = {"complete": "Completa", "incomplete": "Incompleta", "unavailable": "No disponible"}
+    if resumen.creada_utc is None:
+        return f"{estados[resumen.estado]} · {resumen.run_id[:8]}"
+    try:
+        zona = ZoneInfo(st.context.timezone or "UTC")
+    except ZoneInfoNotFoundError:
+        zona = UTC
+    fecha = resumen.creada_utc.astimezone(zona).strftime("%d/%m/%Y %H:%M %Z")
+    return f"{fecha} · {estados[resumen.estado]} · {resumen.run_id[:8]}"
+
+
+def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
+    resultado = ejecucion.resultado
+    configuracion = resultado.configuracion
+    modelos = [modelo for modelo in resultado.modelos if modelo.pronostico is not None]
+    nombres = Counter(["Observado", *(modelo.modelo.manifiesto.nombre for modelo in modelos)])
+    series = {"Observado": resultado.observado}
+    for modelo in modelos:
+        manifiesto = modelo.modelo.manifiesto
+        nombre = manifiesto.nombre
+        if nombres[nombre] > 1:
+            nombre = f"{nombre} ({manifiesto.id})"
+        series[nombre] = modelo.pronostico
+
+    tabla = pd.DataFrame(series)
+    tabla.index.name = "fecha"
+    datos = tabla.reset_index().melt("fecha", var_name="serie", value_name="valor")
+    datos["fecha_utc"] = datos["fecha"].map(pd.Timestamp.isoformat)
+    objetivo = etiquetas_columnas([configuracion.columna_objetivo])[configuracion.columna_objetivo]
+    if configuracion.fuente == "btcusdt_t01" and configuracion.columna_objetivo == "close":
+        objetivo = f"{objetivo} (USDT)"
+    x = {"field": "fecha", "type": "temporal", "scale": {"type": "utc"}, "title": "Fecha (UTC)"}
+    y = {"field": "valor", "type": "quantitative", "scale": {"zero": False}, "title": objetivo}
+    spec = {
+        "height": 300,
+        "params": [{"name": "zoom_prueba", "select": {"type": "interval", "encodings": ["x"]}, "bind": "scales"}],
+        "layer": [
+            {
+                "data": {"values": [{"fecha": configuracion.corte_utc.isoformat()}]},
+                "mark": {"type": "rule", "color": "#446168", "strokeDash": [5, 4]},
+                "encoding": {"x": x},
+            },
+            {
+                "mark": {"type": "line", "point": True},
+                "encoding": {
+                    "x": x, "y": y,
+                    "color": {"field": "serie", "type": "nominal", "title": None, "sort": list(series)},
+                    "tooltip": [
+                        {"field": "fecha_utc", "type": "nominal", "title": "Fecha (UTC)"},
+                        {"field": "serie", "type": "nominal", "title": "Serie"},
+                        {"field": "valor", "type": "quantitative", "title": objetivo},
+                    ],
+                },
+            },
+        ],
+    }
+    st.subheader("Observados y pronósticos")
+    st.vega_lite_chart(datos, spec, width="stretch", alt=f"Observaciones y pronósticos de {objetivo} por fecha UTC")
+    with st.expander("Valores por fecha"):
+        st.dataframe(tabla.rename_axis("Fecha (UTC)"), width="stretch")
+
+
+def mostrar_historial() -> None:
+    directorio = RAIZ / RUTA_EJECUCIONES
+    try:
+        ejecuciones = listar_ejecuciones(directorio)
+    except ErrorRegistro as error:
+        st.error(str(error))
+        return
+    if not ejecuciones:
+        st.info("Las comparaciones guardadas aparecerán aquí después de ejecutar un experimento.")
+        return
+
+    etiquetas = {ejecucion.run_id: etiqueta_ejecucion(ejecucion) for ejecucion in ejecuciones}
+    run_id = st.selectbox("Ejecución guardada", list(etiquetas), index=None, key="ejecucion_historial",
+                          format_func=etiquetas.__getitem__, placeholder="Selecciona una ejecución")
+    if run_id is None:
+        return
+    try:
+        ejecucion = cargar_ejecucion(run_id, directorio)
+    except ErrorRegistro as error:
+        st.warning(str(error))
+        return
+
+    resultado = ejecucion.resultado
+    configuracion = resultado.configuracion
+    corte = fecha_visible(configuracion.corte_utc).removesuffix("+00:00")
+    st.subheader(configuracion.nombre or "Serie temporal")
+    st.caption(f"Objetivo: {configuracion.columna_objetivo} · Corte: {corte} UTC · "
+               f"{resultado.filas_entrenamiento} observaciones de entrenamiento · Horizonte: {configuracion.horizonte}")
+    mostrar_pronosticos(ejecucion)
+    mostrar_comparacion(resultado, run_id=run_id)
+
+
+def mostrar_panel() -> None:
+    experimento, historial = st.tabs(["Experimento", "Historial"], key="vista_laboratorio")
+    with experimento:
+        mostrar_experimento()
+    with historial:
+        mostrar_historial()
 
 
 mostrar_panel()
