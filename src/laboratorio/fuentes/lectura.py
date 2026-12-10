@@ -1,8 +1,12 @@
 """Lectores tabulares y metadatos del archivo recibido."""
 
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
+from collections.abc import Iterable
+from csv import Error as ErrorCSV, reader
 from dataclasses import dataclass
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, TextIOWrapper
+from itertools import islice
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
@@ -30,6 +34,72 @@ class LecturaTabla:
     sha256: str
     opciones: OpcionesLectura
     nombre: str | None
+
+
+def detectar_codificacion(contenido: bytes) -> str:
+    """Reconoce UTF-16 con BOM y prueba UTF-8 antes de las codificaciones de un byte."""
+    if contenido.startswith((BOM_UTF16_LE, BOM_UTF16_BE)):
+        return "utf-16"
+    for codificacion in ("utf-8-sig", "cp1252"):
+        try:
+            with TextIOWrapper(BytesIO(contenido), encoding=codificacion) as archivo:
+                while archivo.read(65536):
+                    pass
+        except UnicodeDecodeError:
+            continue
+        return codificacion
+    return "latin-1"
+
+
+def detectar_separador(
+    contenido: bytes, separadores: Iterable[str], *, codificacion: str = "utf-8-sig",
+) -> str:
+    """Busca un único separador que produzca varias columnas consistentes en la muestra."""
+    if not contenido:
+        raise ErrorLectura("El archivo está vacío.")
+
+    candidatos = []
+    for separador in separadores:
+        try:
+            with TextIOWrapper(BytesIO(contenido), encoding=codificacion, newline="") as archivo:
+                lector = reader(archivo, delimiter=separador, strict=True)
+                filas = list(islice((fila for fila in lector if fila and (len(fila) > 1 or fila[0].strip())), 30))
+        except UnicodeDecodeError as error:
+            raise ErrorLectura("El contenido no coincide con la codificación indicada.") from error
+        except ErrorCSV:
+            continue
+
+        if filas and len(filas[0]) > 1 and all(len(fila) == len(filas[0]) for fila in filas):
+            candidatos.append(separador)
+
+    if not candidatos:
+        raise ErrorLectura("No se pudo detectar el separador. Revisa la estructura o elígelo en Formato del archivo.")
+    if len(candidatos) > 1:
+        raise ErrorLectura("Más de un separador coincide con el archivo. Elige el correcto en Formato del archivo.")
+    return candidatos[0]
+
+
+def muestrear_delimitado(contenido: bytes, separador: str, codificacion: str) -> pd.DataFrame:
+    """Lee los primeros registros como texto para inspeccionarlos antes de usar el encabezado."""
+    try:
+        return pd.read_csv(BytesIO(contenido), sep=separador, encoding=codificacion,
+                           header=None, nrows=30, dtype=str, keep_default_na=False)
+    except UnicodeDecodeError as error:
+        raise ErrorLectura("El contenido no coincide con la codificación indicada.") from error
+    except pd.errors.EmptyDataError as error:
+        raise ErrorLectura("El archivo está vacío.") from error
+    except ValueError as error:
+        raise ErrorLectura(f"No se pudo leer la muestra del archivo delimitado. {error}") from error
+
+
+def muestrear_hojas_excel(contenido: bytes) -> dict[str, pd.DataFrame]:
+    """Inspecciona los primeros registros de las hojas de un libro XLSX."""
+    try:
+        with pd.ExcelFile(BytesIO(contenido), engine="openpyxl") as libro:
+            return {hoja: pd.read_excel(libro, sheet_name=hoja, header=None, nrows=30, dtype=str, keep_default_na=False)
+                    for hoja in libro.sheet_names}
+    except (ValueError, LookupError, BadZipFile, InvalidFileException, ParseError) as error:
+        raise ErrorLectura(f"No se pudo abrir el libro XLSX. {error}") from error
 
 
 def leer_tabla(
@@ -76,8 +146,8 @@ def listar_hojas_excel(contenido: bytes) -> tuple[str, ...]:
 
 
 def _leer_delimitado(contenido: bytes, opciones: OpcionesLectura) -> pd.DataFrame:
-    if len(opciones.separador) != 1 or opciones.separador == opciones.decimal:
-        raise ErrorLectura("El separador debe ser un carácter distinto del decimal.")
+    if len(opciones.separador) != 1:
+        raise ErrorLectura("El separador debe ser un solo carácter.")
 
     archivo = BytesIO(contenido)
     columnas = opciones.columnas_sin_encabezado

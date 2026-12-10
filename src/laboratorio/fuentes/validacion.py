@@ -55,7 +55,7 @@ def validar_serie(
             "columnas_ausentes", f"Columnas ausentes ({', '.join(faltan)}).", len(faltan),
         ),))
 
-    fechas = _convertir_fechas(tabla[columna_fecha], formato_fecha, unidad_fecha, zona_horaria)
+    fechas = convertir_fechas(tabla[columna_fecha], formato_fecha, unidad_fecha, zona_horaria)
     objetivo = pd.to_numeric(tabla[columna_objetivo], errors="coerce")
     fechas_invalidas = fechas.isna()
     if is_bool_dtype(objetivo.dtype) or is_complex_dtype(objetivo.dtype):
@@ -89,12 +89,13 @@ def validar_serie(
     )
 
 
-def _convertir_fechas(
+def convertir_fechas(
     columna: pd.Series,
     formato: str,
     unidad: UnidadFecha | None,
-    zona_horaria: str,
+    zona_horaria: str = "UTC",
 ) -> pd.Series:
+    """Interpreta fechas con el formato indicado y las convierte a UTC."""
     if unidad is not None:
         instantes = pd.to_numeric(columna, errors="coerce", dtype_backend="numpy_nullable")
         return pd.to_datetime(instantes, unit=unidad, errors="coerce", utc=True)
