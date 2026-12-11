@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "timesfm_2_5",
+  "name": "TimesFM 2.5",
+  "adapter_id": "timesfm_2_5",
+  "parameters": [
+    {
+      "name": "ventana_contexto",
+      "type": "int",
+      "default": 512,
+      "min": 1,
+      "max": 16256
+    }
+  ]
+}
