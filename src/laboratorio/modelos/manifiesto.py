@@ -64,14 +64,34 @@ class ManifiestoModelo:
         }
 
 
+def manifiesto_json(manifiesto: ManifiestoModelo) -> dict:
+    """Representa una configuración con el esquema JSON del catálogo."""
+    parametros = []
+    for parametro in manifiesto.parametros:
+        datos = {"name": parametro.nombre, "type": parametro.tipo, "default": parametro.predeterminado}
+        if parametro.minimo is not None:
+            datos["min"] = parametro.minimo
+        if parametro.maximo is not None:
+            datos["max"] = parametro.maximo
+        if parametro.opciones:
+            datos["options"] = list(parametro.opciones)
+        parametros.append(datos)
+    return {"schema_version": manifiesto.version, "id": manifiesto.id, "name": manifiesto.nombre,
+            "adapter_id": manifiesto.id_adaptador, "parameters": parametros}
+
+
 def leer_manifiesto(ruta: Path) -> ManifiestoModelo:
-    with ruta.open(encoding="utf-8-sig") as archivo:
-        try:
-            contenido = json.load(
-                archivo, object_pairs_hook=_objeto_sin_claves_repetidas, parse_constant=_rechazar_constante,
-            )
-        except RecursionError as error:
-            raise ErrorManifiesto("El manifiesto contiene demasiados niveles de anidamiento.") from error
+    return leer_json_manifiesto(ruta.read_bytes())
+
+
+def leer_json_manifiesto(datos: bytes) -> ManifiestoModelo:
+    try:
+        contenido = json.loads(
+            datos.decode("utf-8-sig"), object_pairs_hook=_objeto_sin_claves_repetidas,
+            parse_constant=_rechazar_constante,
+        )
+    except RecursionError as error:
+        raise ErrorManifiesto("El manifiesto contiene demasiados niveles de anidamiento.") from error
     return interpretar_manifiesto(contenido)
 
 

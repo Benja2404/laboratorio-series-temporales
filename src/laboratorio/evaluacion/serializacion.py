@@ -1,6 +1,7 @@
 """Representación JSON de la configuración y CSV de las series evaluadas."""
 
 from collections import defaultdict
+from collections.abc import Iterator
 from csv import DictReader, writer
 from dataclasses import asdict
 from io import StringIO
@@ -13,7 +14,7 @@ from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, Model
 from laboratorio.evaluacion.motor import ResultadoExperimento
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01
 from laboratorio.fuentes.lectura import OpcionesLectura
-from laboratorio.modelos.manifiesto import ManifiestoModelo, interpretar_manifiesto
+from laboratorio.modelos.manifiesto import interpretar_manifiesto, manifiesto_json
 
 CAMPOS_CSV = ("fecha_utc", "modelo_id", "observado", "pronostico")
 TRANSFORMACION = {"zona_horaria": "UTC", "escalado": None, "particion": "corte_unico"}
@@ -25,25 +26,10 @@ def _referencia(configuracion: ConfiguracionExperimento) -> dict[str, str | None
     return {"tipo": "archivo_original", "nombre": configuracion.nombre, "sha256": configuracion.sha256}
 
 
-def _manifiesto_json(manifiesto: ManifiestoModelo) -> dict:
-    parametros = []
-    for parametro in manifiesto.parametros:
-        datos = {"name": parametro.nombre, "type": parametro.tipo, "default": parametro.predeterminado}
-        if parametro.minimo is not None:
-            datos["min"] = parametro.minimo
-        if parametro.maximo is not None:
-            datos["max"] = parametro.maximo
-        if parametro.opciones:
-            datos["options"] = list(parametro.opciones)
-        parametros.append(datos)
-    return {"schema_version": manifiesto.version, "id": manifiesto.id, "name": manifiesto.nombre,
-            "adapter_id": manifiesto.id_adaptador, "parameters": parametros}
-
-
 def configuracion_json(configuracion: ConfiguracionExperimento) -> dict:
     datos = asdict(configuracion)
     datos["corte_utc"] = configuracion.corte_utc.isoformat()
-    datos["modelos"] = [{"manifiesto": _manifiesto_json(modelo.manifiesto), "parametros": modelo.parametros}
+    datos["modelos"] = [{"manifiesto": manifiesto_json(modelo.manifiesto), "parametros": modelo.parametros}
                         for modelo in configuracion.modelos]
     datos["referencia_datos"] = _referencia(configuracion)
     datos["transformacion"] = dict(TRANSFORMACION)
@@ -84,10 +70,8 @@ def reconstruir_configuracion(datos: dict) -> ConfiguracionExperimento:
     return configuracion
 
 
-def pronosticos_csv(resultado: ResultadoExperimento) -> bytes:
-    archivo = StringIO(newline="")
-    lineas = writer(archivo, lineterminator="\n")
-    lineas.writerow(CAMPOS_CSV)
+def filas_pronosticos(resultado: ResultadoExperimento) -> Iterator[tuple[str, str, int | float, int | float | None]]:
+    """Genera los valores observados y pronosticados por fecha y modelo."""
     fechas = tuple(fecha.isoformat() for fecha in resultado.observado.index)
     reales = resultado.observado.tolist()
     for modelo in resultado.modelos:
@@ -98,7 +82,14 @@ def pronosticos_csv(resultado: ResultadoExperimento) -> bytes:
                 raise ValueError("El índice de un pronóstico no coincide con los datos observados.")
             predicciones = modelo.pronostico.tolist()
         for fecha, real, prediccion in zip(fechas, reales, predicciones, strict=True):
-            lineas.writerow((fecha, modelo.modelo.manifiesto.id, real, prediccion))
+            yield fecha, modelo.modelo.manifiesto.id, real, prediccion
+
+
+def pronosticos_csv(resultado: ResultadoExperimento) -> bytes:
+    archivo = StringIO(newline="")
+    lineas = writer(archivo, lineterminator="\n")
+    lineas.writerow(CAMPOS_CSV)
+    lineas.writerows(filas_pronosticos(resultado))
     return archivo.getvalue().encode("utf-8")
 
 
