@@ -55,6 +55,10 @@ def _git(raiz: Path, *argumentos: str) -> str | None:
 def _huella_codigo(raiz: Path) -> str | None:
     archivos = sorted((
         *raiz.glob("src/laboratorio/**/*.py"), *raiz.glob("app/*.py"), *raiz.glob("configuraciones/modelos/*.json"),
+        *raiz.glob("configuraciones/modelos/paquetes/*/modelo.json"),
+        *raiz.glob("configuraciones/modelos/paquetes/*/adaptador.py"),
+        *raiz.glob("configuraciones/modelos/paquetes/*/sha256-pesos.txt"),
+        *raiz.glob("entornos/*/pyproject.toml"), *raiz.glob("entornos/*/uv.lock"),
         *(raiz / nombre for nombre in ("pyproject.toml", "uv.lock", ".python-version") if (raiz / nombre).is_file()),
     ))
     if not archivos:

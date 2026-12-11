@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -12,11 +13,13 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, FuenteExperimento, ModeloConfigurado
+from laboratorio.evaluacion.exportacion import exportar_metricas_csv, exportar_pronosticos_csv
 from laboratorio.evaluacion.motor import ResultadoExperimento, ejecutar_experimento
 from laboratorio.evaluacion.registro import (
     EjecucionRegistrada, ErrorRegistro, ResumenEjecucion, RUTA_EJECUCIONES, cargar_ejecucion,
-    guardar_ejecucion, listar_ejecuciones,
+    guardar_ejecucion, listar_ejecuciones, repetir_ejecucion,
 )
+from laboratorio.evaluacion.seguimiento_mlflow import ErrorSeguimiento, RUTA_MLFLOW, enlace_publicacion, publicar_ejecucion
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, calendario_btcusdt_t01, leer_btcusdt_t01
 from laboratorio.fuentes.inferencia import (
     FORMATOS_FECHA, NOMBRES_FECHA, NOMBRES_OBJETIVO, columna_numerica, formatos_fecha_probables,
@@ -30,7 +33,9 @@ from laboratorio.fuentes.preparacion import ParticionTemporal, particionar_serie
 from laboratorio.fuentes.validacion import UnidadFecha, ValidacionSerie, validar_serie
 from laboratorio.modelos.catalogo import ModeloCatalogado, cargar_catalogo
 from laboratorio.modelos.contrato import ValorParametro
+from laboratorio.modelos.importacion import FORMATOS_IMPORTACION, guardar_variante, importar_modelo
 from laboratorio.modelos.manifiesto import ParametroModelo
+from laboratorio.modelos.paquetes import instalar_paquete
 from laboratorio.modelos.referencia import AutorregresionLineal, validar_historial_autorregresivo
 
 RAIZ = Path(__file__).resolve().parents[1]
@@ -38,6 +43,8 @@ RUTA_CATALOGO = RAIZ / "configuraciones" / "modelos"
 CLAVE_CONFIRMACION = "configuracion_experimento"
 CLAVE_RESULTADO = "resultado_experimento"
 CLAVE_EJECUCION = "ejecucion_registrada"
+CLAVE_HISTORIAL = "ejecucion_historial"
+CLAVE_REPETICION = "repeticion_reciente"
 ETIQUETA_ARCHIVO = "Archivo local"
 ETIQUETA_BTCUSDT = "BTCUSDT · T01"
 SEPARADORES = {"Coma": ",", "Punto y coma": ";", "Tabulador": "\t", "Barra vertical": "|"}
@@ -192,7 +199,11 @@ def seleccionar_variables(
 
 
 def ajustar_parametro(parametro: ParametroModelo, clave: str) -> ValorParametro:
-    etiqueta = "Rezagos" if parametro.nombre == "rezagos" else parametro.nombre
+    etiquetas = {
+        "rezagos": "Rezagos", "tendencia": "Tendencia", "neuronas": "Neuronas", "epocas": "Épocas", "semilla": "Semilla",
+        "ventana_contexto": "Ventana máxima de contexto",
+    }
+    etiqueta = etiquetas.get(parametro.nombre, parametro.nombre)
     valor = parametro.predeterminado
     if parametro.tipo == "bool":
         return st.checkbox(etiqueta, value=valor, key=clave)
@@ -247,6 +258,112 @@ def seleccionar_modelos() -> list[ModeloCatalogado]:
         format_func=lambda id_modelo: disponibles[id_modelo].manifiesto.nombre,
     )
     return [disponibles[modelo] for modelo in seleccion]
+
+
+def mostrar_alta_modelo() -> None:
+    with st.expander("Agregar modelo"):
+        modo = st.radio("Método de ingreso", ("Importar archivo", "Ingresar manualmente"), horizontal=True)
+        if modo == "Ingresar manualmente":
+            mostrar_formulario_modelo()
+        else:
+            mostrar_importacion_modelo()
+
+
+def mostrar_importacion_modelo() -> None:
+    archivo = st.file_uploader(
+        "Archivo del modelo", type=[*FORMATOS_IMPORTACION, "zip"], key="archivo_modelo",
+        help="TXT, CSV y XLSX para configuraciones. ZIP con modelo.json y adaptador.py para un adaptador propio.",
+    )
+    formato = Path(archivo.name).suffix.lower() if archivo is not None else ""
+    puede_importar = archivo is not None
+    if formato == ".zip":
+        huella = sha256(archivo.getbuffer()).hexdigest()
+        puede_importar = st.checkbox(
+            "Confío en el código Python del paquete y autorizo su ejecución",
+            key=f"autorizar_paquete-{huella}",
+        )
+    if not st.button("Importar al catálogo", key="importar_modelo", disabled=not puede_importar):
+        return
+    try:
+        if formato == ".zip":
+            manifiesto, ruta = instalar_paquete(archivo.getvalue(), RUTA_CATALOGO)
+            catalogo = cargar_catalogo(RUTA_CATALOGO)
+            modelo = next((entrada for entrada in catalogo.modelos if entrada.manifiesto.id == manifiesto.id), None)
+            if modelo is None or modelo.adaptador is None:
+                detalle = modelo.motivo if modelo is not None else "Revisa los avisos del catálogo."
+                st.warning(f"Paquete guardado. El modelo aún no está disponible. {detalle}")
+                return
+        else:
+            _, ruta = importar_modelo(archivo.getvalue(), formato, RUTA_CATALOGO)
+    except ValueError as error:
+        st.error(str(error))
+    except OSError:
+        st.error("No se pudo guardar el modelo en la carpeta del catálogo.")
+    else:
+        st.success("Modelo importado al catálogo.")
+        st.caption(f"Archivo generado · {ruta.name}")
+
+
+def mostrar_formulario_modelo() -> None:
+    try:
+        catalogo = cargar_catalogo(RUTA_CATALOGO)
+    except OSError:
+        st.error("No se pudo leer la carpeta del catálogo.")
+        return
+
+    bases = {}
+    for modelo in catalogo.modelos:
+        if modelo.adaptador is None:
+            continue
+        propio = modelo.manifiesto.id_adaptador
+        if propio not in bases or modelo.es_base:
+            bases[propio] = modelo
+    if not bases:
+        st.info("Instala un adaptador disponible para crear una configuración.")
+        return
+
+    clave_tipo = "tipo_modelo_manual"
+    actual = st.session_state.get(clave_tipo)
+    if actual is not None and actual not in bases:
+        st.session_state[clave_tipo] = None
+    elegido = st.selectbox(
+        "Tipo de modelo", options=list(bases), index=None, placeholder="Selecciona un modelo",
+        format_func=lambda clave: bases[clave].manifiesto.nombre, key=clave_tipo,
+    )
+    if elegido is None:
+        return
+    modelo = bases[elegido]
+    base = modelo.manifiesto
+    clave = clave_de(base)
+    with st.form(f"alta_modelo-{clave}"):
+        nombre = st.text_input("Nombre del modelo")
+        identificador = st.text_input("Identificador", help="Usa un identificador diferente al de los modelos del catálogo.")
+        if not base.parametros:
+            st.caption("Este modelo no tiene parámetros ajustables.")
+        valores = {}
+        errores = []
+        for parametro in base.parametros:
+            try:
+                valores[parametro.nombre] = ajustar_parametro(parametro, f"alta-parametro-{clave}-{parametro.nombre}")
+            except ValueError as error:
+                errores.append(str(error))
+        if modelo.capacidades is not None and modelo.capacidades.usa_pesos_preentrenados:
+            pesos = modelo.ruta_pesos.name if modelo.ruta_pesos else "Checkpoint definido por el adaptador"
+            st.caption(f"Pesos preentrenados · {pesos}")
+        guardar = st.form_submit_button("Guardar en el catálogo")
+    for error in errores:
+        st.warning(error)
+    if not guardar or errores:
+        return
+    try:
+        _, ruta = guardar_variante(base, identificador, nombre, valores, RUTA_CATALOGO)
+    except ValueError as error:
+        st.error(str(error))
+    except OSError:
+        st.error("No se pudo guardar el modelo en la carpeta del catálogo.")
+    else:
+        st.success("Modelo guardado en el catálogo.")
+        st.caption(f"Archivo generado · {ruta.name}")
 
 
 def parametrizar_modelos(modelos: list[ModeloCatalogado], filas_entrenamiento: int) -> tuple[ModeloConfigurado, ...]:
@@ -398,13 +515,19 @@ def solicitar_comparacion(configuracion: ConfiguracionExperimento, lectura: Lect
         st.session_state[CLAVE_EJECUCION] = ejecucion.run_id
 
 
-def mostrar_comparacion(resultado: ResultadoExperimento, *, run_id: str | None = None) -> None:
+def mostrar_comparacion(
+    resultado: ResultadoExperimento, *, run_id: str | None = None, graficos: bool = False,
+) -> None:
     estados = {"success": "Evaluado", "failed": "Fallido", "skipped": "Omitido"}
+    nombres = Counter(modelo.modelo.manifiesto.nombre for modelo in resultado.modelos)
     filas = []
     with st.container(border=True):
         st.subheader("Comparación de modelos")
         for modelo in resultado.modelos:
-            nombre = modelo.modelo.manifiesto.nombre
+            manifiesto = modelo.modelo.manifiesto
+            nombre = manifiesto.nombre
+            if graficos and nombres[nombre] > 1:
+                nombre = f"{nombre} ({manifiesto.id})"
             metricas = modelo.metricas
             filas.append({
                 "Modelo": nombre,
@@ -421,6 +544,41 @@ def mostrar_comparacion(resultado: ResultadoExperimento, *, run_id: str | None =
                    f"Preparación de datos: {resultado.preparacion_datos_segundos:.4f} s")
         if run_id:
             st.caption(f"Ejecución guardada · {run_id}")
+        if graficos:
+            mostrar_graficos_comparacion(pd.DataFrame(filas))
+
+
+def mostrar_graficos_comparacion(tabla: pd.DataFrame) -> None:
+    izquierda, derecha = st.columns(2)
+    for panel, titulo, columnas, escala in (
+        (izquierda, "Errores por modelo", ["MAE", "RMSE"], "Error"),
+        (derecha, "Tiempos por modelo", ["Ajuste (s)", "Inferencia (s)"], "Segundos"),
+    ):
+        datos = tabla.melt(
+            id_vars="Modelo", value_vars=columnas, var_name="Indicador", value_name="Valor",
+        ).dropna(subset=["Valor"])
+        if not datos.empty:
+            indicador = {"field": "Indicador", "type": "nominal", "sort": columnas}
+            modelo = {"field": "Modelo", "type": "nominal", "sort": tabla["Modelo"].tolist()}
+            valor = {"field": "Valor", "type": "quantitative", "title": escala}
+            spec = {
+                "height": {"step": 44},
+                "mark": "bar",
+                "encoding": {
+                    "x": valor,
+                    "y": {**modelo, "title": None},
+                    "yOffset": indicador,
+                    "color": {**indicador, "title": None},
+                    "tooltip": [
+                        {"field": "Modelo", "type": "nominal"},
+                        {"field": "Indicador", "type": "nominal"},
+                        valor,
+                    ],
+                },
+            }
+            with panel:
+                st.markdown(f"**{titulo}**")
+                st.vega_lite_chart(datos, spec, width="stretch", alt=titulo)
 
 
 def configurar_serie(fuente: FuenteExperimento, lectura: LecturaTabla, resultados: DeltaGenerator) -> None:
@@ -528,6 +686,7 @@ def mostrar_experimento() -> None:
         with st.container(border=True):
             st.subheader("Serie temporal")
             datos = leer_fuente()
+        mostrar_alta_modelo()
         if datos is None:
             invalidar_experimento()
         else:
@@ -574,7 +733,6 @@ def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
     y = {"field": "valor", "type": "quantitative", "scale": {"zero": False}, "title": objetivo}
     spec = {
         "height": 300,
-        "params": [{"name": "zoom_prueba", "select": {"type": "interval", "encodings": ["x"]}, "bind": "scales"}],
         "layer": [
             {
                 "data": {"values": [{"fecha": configuracion.corte_utc.isoformat()}]},
@@ -601,6 +759,81 @@ def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
         st.dataframe(tabla.rename_axis("Fecha (UTC)"), width="stretch")
 
 
+def mostrar_configuracion_guardada(configuracion: ConfiguracionExperimento) -> None:
+    filas = [
+        {"Modelo": modelo.manifiesto.nombre, "Parámetro": "Rezagos" if nombre == "rezagos" else nombre, "Valor": str(valor)}
+        for modelo in configuracion.modelos for nombre, valor in modelo.parametros
+    ]
+    if filas:
+        with st.expander("Parámetros utilizados"):
+            st.dataframe(filas, hide_index=True, width="stretch")
+
+
+def mostrar_resultados_guardados(ejecucion: EjecucionRegistrada) -> None:
+    vista = st.segmented_control(
+        "Vista de la ejecución", ["Gráficos", "Pronósticos CSV", "Métricas CSV"],
+        default="Gráficos", required=True, key=f"vista-ejecucion-{ejecucion.run_id}",
+    )
+    if vista == "Gráficos":
+        mostrar_pronosticos(ejecucion)
+        mostrar_comparacion(ejecucion.resultado, run_id=ejecucion.run_id, graficos=True)
+        return
+
+    sufijo = ejecucion.run_id[:8]
+    if vista == "Pronósticos CSV":
+        archivo, contenido = f"pronosticos-{sufijo}.csv", exportar_pronosticos_csv(ejecucion)
+    else:
+        archivo, contenido = f"metricas-{sufijo}.csv", exportar_metricas_csv(ejecucion)
+    tabla = pd.read_csv(BytesIO(contenido), encoding="utf-8-sig", dtype=str, keep_default_na=False)
+    st.caption(archivo)
+    st.dataframe(tabla, hide_index=True, width="stretch", alt=f"Contenido de {archivo}")
+
+
+def solicitar_repeticion(ejecucion: EjecucionRegistrada, directorio: Path) -> None:
+    configuracion = ejecucion.resultado.configuracion
+    with st.expander("Repetir ejecución"), st.form(f"repetir-{ejecucion.run_id}", border=False):
+        archivo = None
+        if configuracion.fuente == "archivo":
+            archivo = st.file_uploader(
+                "Adjunta el archivo original", type=[configuracion.formato], key=f"original-{ejecucion.run_id}",
+            )
+        else:
+            st.caption("Se verificarán los archivos originales de BTCUSDT · T01.")
+        confirmar = st.form_submit_button("Confirmar repetición", key="confirmar_repeticion")
+    if not confirmar:
+        return
+
+    try:
+        with st.spinner("Repitiendo la ejecución…"):
+            repetida = repetir_ejecucion(
+                ejecucion.run_id, directorio, raiz_proyecto=RAIZ,
+                archivo_original=archivo.getvalue() if archivo is not None else None,
+            )
+    except ErrorRegistro as error:
+        st.warning(str(error))
+        return
+    st.session_state[CLAVE_REPETICION] = repetida.run_id
+    st.rerun()
+
+
+def mostrar_seguimiento_mlflow(ejecucion: EjecucionRegistrada) -> None:
+    directorio = RAIZ / RUTA_MLFLOW
+    run_id = ejecucion.run_id
+    try:
+        enlace = enlace_publicacion(run_id, directorio)
+        if enlace is None and st.button("Publicar en MLflow", key=f"mlflow-{run_id}"):
+            with st.spinner("Publicando en MLflow…"):
+                mlflow_id = publicar_ejecucion(ejecucion, directorio)
+                enlace = enlace_publicacion(run_id, directorio)
+            st.success(f"Ejecución disponible en MLflow · {mlflow_id}")
+    except ErrorSeguimiento as error:
+        st.warning(str(error))
+        return
+
+    if enlace:
+        st.link_button("Abrir en MLflow", enlace, icon=":material/open_in_new:")
+
+
 def mostrar_historial() -> None:
     directorio = RAIZ / RUTA_EJECUCIONES
     try:
@@ -613,7 +846,10 @@ def mostrar_historial() -> None:
         return
 
     etiquetas = {ejecucion.run_id: etiqueta_ejecucion(ejecucion) for ejecucion in ejecuciones}
-    run_id = st.selectbox("Ejecución guardada", list(etiquetas), index=None, key="ejecucion_historial",
+    repetida = st.session_state.pop(CLAVE_REPETICION, None)
+    if repetida in etiquetas:
+        st.session_state[CLAVE_HISTORIAL] = repetida
+    run_id = st.selectbox("Ejecución guardada", list(etiquetas), index=None, key=CLAVE_HISTORIAL,
                           format_func=etiquetas.__getitem__, placeholder="Selecciona una ejecución")
     if run_id is None:
         return
@@ -629,8 +865,22 @@ def mostrar_historial() -> None:
     st.subheader(configuracion.nombre or "Serie temporal")
     st.caption(f"Objetivo: {configuracion.columna_objetivo} · Corte: {corte} UTC · "
                f"{resultado.filas_entrenamiento} observaciones de entrenamiento · Horizonte: {configuracion.horizonte}")
-    mostrar_pronosticos(ejecucion)
-    mostrar_comparacion(resultado, run_id=run_id)
+    if run_id == repetida:
+        st.success("Repetición guardada como una ejecución nueva.")
+    if ejecucion.parent_run_id:
+        st.caption(f"Ejecución de origen · {ejecucion.parent_run_id}")
+    if ejecucion.cambios_entorno:
+        etiquetas_entorno = {
+            "python": "versión de Python", "dependencias": "dependencias", "sistema_operativo": "sistema operativo",
+            "arquitectura": "arquitectura", "procesador": "procesador", "dispositivo": "dispositivo de cómputo",
+            "git_commit": "commit de Git", "git_modificado": "estado de Git", "sha256_codigo": "huella del código",
+        }
+        cambios = [etiquetas_entorno.get(campo, campo) for campo in ejecucion.cambios_entorno]
+        st.info(f"Cambios de entorno respecto de la ejecución original: {', '.join(cambios)}.")
+    mostrar_seguimiento_mlflow(ejecucion)
+    mostrar_resultados_guardados(ejecucion)
+    mostrar_configuracion_guardada(configuracion)
+    solicitar_repeticion(ejecucion, directorio)
 
 
 def mostrar_panel() -> None:
