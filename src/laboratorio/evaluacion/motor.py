@@ -15,7 +15,7 @@ from laboratorio.fuentes.lectura import LecturaTabla
 from laboratorio.fuentes.preparacion import ParticionTemporal, particionar_serie
 from laboratorio.fuentes.validacion import validar_serie
 from laboratorio.modelos.catalogo import CatalogoModelos, ModeloCatalogado
-from laboratorio.modelos.contrato import AdaptadorEntrenable
+from laboratorio.modelos.contrato import AdaptadorEntrenable, AdaptadorEntrenableConHorizonte
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +130,12 @@ def _ejecutar_modelo(
             etapa = "Ajuste"
             inicio_ajuste = perf_counter()
             try:
-                cast(AdaptadorEntrenable, adaptador).fit(entrenamiento, objetivo=objetivo, parametros=parametros)
+                if entrada.capacidades.requiere_horizonte_ajuste:
+                    cast(AdaptadorEntrenableConHorizonte, adaptador).fit(
+                        entrenamiento, objetivo=objetivo, parametros=parametros, horizonte=len(fechas),
+                    )
+                else:
+                    cast(AdaptadorEntrenable, adaptador).fit(entrenamiento, objetivo=objetivo, parametros=parametros)
             finally:
                 ajuste = perf_counter() - inicio_ajuste
 

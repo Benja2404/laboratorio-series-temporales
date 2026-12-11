@@ -14,6 +14,8 @@ class CapacidadesModelo:
     fit_required: bool
     exogenous: bool = False
     dependencias: tuple[str, ...] = ()
+    requiere_horizonte_ajuste: bool = False
+    usa_pesos_preentrenados: bool = False
 
 
 class AdaptadorModelo(Protocol):
@@ -46,3 +48,14 @@ class AdaptadorEntrenable(AdaptadorModelo, Protocol):
     ) -> None:
         """Ajusta una instancia con la partición de entrenamiento indexada por fecha."""
         ...
+
+
+class AdaptadorEntrenableConHorizonte(AdaptadorModelo, Protocol):
+    def fit(
+        self,
+        entrenamiento: pd.DataFrame,
+        *,
+        objetivo: str,
+        parametros: Mapping[str, ValorParametro],
+        horizonte: int,
+    ) -> None: ...
