@@ -7,6 +7,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from laboratorio.modelos.contrato import AdaptadorModelo, CapacidadesModelo
+from laboratorio.modelos.darts import ID_ADAPTADOR_DARTS, adaptador_darts, normalizar_modelo_darts
 from laboratorio.modelos.manifiesto import ManifiestoModelo, leer_manifiesto
 from laboratorio.modelos.paquetes import (
     CARPETA_PAQUETES, NOMBRE_ADAPTADOR, cargar_adaptador, pesos_del_paquete, rutas_manifiestos,
@@ -79,6 +80,15 @@ def cargar_catalogo(
             continue
         identificador = manifiesto.id_adaptador
         es_paquete = ruta.parent.parent == directorio / CARPETA_PAQUETES
+        if adaptadores is None and (manifiesto.origen is not None or identificador == ID_ADAPTADOR_DARTS):
+            try:
+                manifiesto = normalizar_modelo_darts(manifiesto)
+                clase = adaptador_darts(manifiesto.origen)
+            except (OSError, ValueError) as error:
+                modelos.append(ModeloCatalogado(manifiesto, None, motivo=str(error)))
+            else:
+                modelos.append(_vincular_adaptador(manifiesto, clase))
+            continue
         if identificador in errores:
             modelos.append(ModeloCatalogado(manifiesto, None, motivo=errores[identificador]))
             continue

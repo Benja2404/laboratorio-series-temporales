@@ -1,9 +1,11 @@
 """Activación local de paquetes de modelos con un adaptador Python de confianza."""
 
 from collections import Counter
+from collections.abc import Mapping
 from functools import lru_cache
 from hashlib import file_digest, sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,7 +13,10 @@ from threading import Lock
 from types import ModuleType
 from zipfile import BadZipFile, ZipFile
 
-from laboratorio.modelos.manifiesto import ErrorManifiesto, ManifiestoModelo, leer_json_manifiesto, leer_manifiesto
+from laboratorio.modelos.darts import ID_ADAPTADOR_DARTS
+from laboratorio.modelos.manifiesto import (
+    ErrorManifiesto, ManifiestoModelo, leer_json_manifiesto, leer_manifiesto, manifiesto_json,
+)
 from laboratorio.modelos.registro import ADAPTADORES
 
 
@@ -43,22 +48,42 @@ def manifiestos_validos(directorio: Path) -> list[tuple[Path, ManifiestoModelo]]
     return leidos
 
 
-def instalar_paquete(contenido: bytes, directorio: Path) -> tuple[ManifiestoModelo, Path]:
+def describir_paquete(contenido: bytes) -> tuple[ManifiestoModelo, bool]:
+    """Lee el manifiesto y detecta el checkpoint sin cargar el adaptador."""
+    try:
+        with ZipFile(BytesIO(contenido)) as archivo:
+            manifiesto = _manifiesto_paquete(archivo)
+            return manifiesto, NOMBRE_PESOS in archivo.namelist()
+    except (BadZipFile, RuntimeError, NotImplementedError) as error:
+        raise ErrorManifiesto("No se pudo leer el paquete ZIP. Revisa que esté íntegro y sin cifrado.") from error
+
+
+def instalar_paquete(
+    contenido: bytes, directorio: Path, *, valores: Mapping[str, object] | None = None,
+) -> tuple[ManifiestoModelo, Path]:
     """Publica los archivos en conjunto. El catálogo cargará el Python al resolver el adaptador."""
     try:
         with ZipFile(BytesIO(contenido)) as archivo:
-            _validar_contenido(archivo)
-            datos = archivo.read(NOMBRE_MANIFIESTO)
-            manifiesto = leer_json_manifiesto(datos)
+            manifiesto = _manifiesto_paquete(archivo)
+            if valores is not None:
+                manifiesto = manifiesto.con_parametros(valores)
             adaptador = archivo.read(NOMBRE_ADAPTADOR)
             compile(adaptador, NOMBRE_ADAPTADOR, "exec", dont_inherit=True)
             with bloqueo_alta:
-                destino = _publicar_paquete(archivo, datos, manifiesto, adaptador, directorio)
+                destino = _publicar_paquete(archivo, manifiesto, adaptador, directorio)
     except (BadZipFile, RuntimeError, NotImplementedError) as error:
         raise ErrorManifiesto("No se pudo leer el paquete ZIP. Revisa que esté íntegro y sin cifrado.") from error
     except SyntaxError as error:
         raise ErrorManifiesto(f"El adaptador tiene un error de sintaxis en la línea {error.lineno}.") from error
     return manifiesto, destino / NOMBRE_MANIFIESTO
+
+
+def _manifiesto_paquete(archivo: ZipFile) -> ManifiestoModelo:
+    _validar_contenido(archivo)
+    manifiesto = leer_json_manifiesto(archivo.read(NOMBRE_MANIFIESTO))
+    if manifiesto.origen is not None or manifiesto.id_adaptador == ID_ADAPTADOR_DARTS:
+        raise ErrorManifiesto("La referencia a un modelo de biblioteca se importa como JSON independiente.")
+    return manifiesto
 
 
 def _validar_contenido(archivo: ZipFile) -> None:
@@ -73,7 +98,7 @@ def _validar_contenido(archivo: ZipFile) -> None:
 
 
 def _publicar_paquete(
-    archivo: ZipFile, datos: bytes, manifiesto: ManifiestoModelo, adaptador: bytes, directorio: Path,
+    archivo: ZipFile, manifiesto: ManifiestoModelo, adaptador: bytes, directorio: Path,
 ) -> Path:
     if manifiesto.id_adaptador in ADAPTADORES:
         raise ErrorManifiesto(f"Ya existe un adaptador incorporado con el identificador '{manifiesto.id_adaptador}'.")
@@ -89,7 +114,8 @@ def _publicar_paquete(
     with TemporaryDirectory(dir=paquetes, prefix=".alta-") as temporal:
         origen = Path(temporal) / "contenido"
         origen.mkdir()
-        (origen / NOMBRE_MANIFIESTO).write_bytes(datos)
+        datos = json.dumps(manifiesto_json(manifiesto), ensure_ascii=False, indent=2, allow_nan=False)
+        (origen / NOMBRE_MANIFIESTO).write_text(datos + "\n", encoding="utf-8")
         (origen / NOMBRE_ADAPTADOR).write_bytes(adaptador)
         (origen / HUELLA_ADAPTADOR).write_text(sha256(adaptador).hexdigest(), encoding="ascii")
         if NOMBRE_PESOS in archivo.namelist():

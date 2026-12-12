@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from laboratorio.fuentes.lectura import ErrorLectura, detectar_codificacion, detectar_separador
+from laboratorio.modelos.darts import ID_ADAPTADOR_DARTS, preparar_modelo_darts
 from laboratorio.modelos.manifiesto import (
     ErrorManifiesto, ManifiestoModelo, interpretar_manifiesto, manifiesto_json,
 )
@@ -29,22 +30,27 @@ CAMPOS_MODELO = ("schema_version", "id", "name", "adapter_id")
 CAMPOS_PARAMETRO = ("parameter", "type", "default", "min", "max", "options")
 
 
-def importar_modelo(contenido: bytes, formato: str, directorio: Path) -> tuple[ManifiestoModelo, Path]:
+def describir_modelo_tabular(contenido: bytes, formato: str) -> ManifiestoModelo:
+    return _interpretar_tabla(_leer_filas(contenido, formato))
+
+
+def importar_modelo(
+    contenido: bytes, formato: str, directorio: Path, *, valores: Mapping[str, object] | None = None,
+) -> tuple[ManifiestoModelo, Path]:
     """Valida un archivo tabular y publica su JSON sin sobrescribir modelos del catálogo."""
-    manifiesto = _interpretar_tabla(_leer_filas(contenido, formato))
+    manifiesto = describir_modelo_tabular(contenido, formato)
+    if valores:
+        manifiesto = preparar_configuracion(manifiesto, directorio).con_parametros(valores)
     return guardar_configuracion(manifiesto, directorio, prefijo="importado")
 
 
 def guardar_variante(
     base: ManifiestoModelo, identificador: str, nombre: str, valores: Mapping[str, object], directorio: Path,
+    *, prefijo: str = "manual",
 ) -> tuple[ManifiestoModelo, Path]:
     """Guarda los valores elegidos para el adaptador con los tipos y límites de su manifiesto."""
-    validados = base.validar_parametros(valores)
-    parametros = tuple(
-        replace(parametro, predeterminado=validados[parametro.nombre]) for parametro in base.parametros
-    )
-    manifiesto = replace(base, id=identificador, nombre=nombre, parametros=parametros)
-    return guardar_configuracion(manifiesto, directorio, prefijo="manual")
+    manifiesto = replace(base.con_parametros(valores), id=identificador, nombre=nombre)
+    return guardar_configuracion(manifiesto, directorio, prefijo=prefijo)
 
 
 def guardar_configuracion(
@@ -57,24 +63,36 @@ def guardar_configuracion(
 
     with bloqueo_alta:
         existentes = manifiestos_validos(directorio)
-        identificador = manifiesto.id_adaptador
-        incorporado = identificador in ADAPTADORES
-        bases = [
-            existente for ruta, existente in existentes
-            if existente.id_adaptador == identificador
-            and (existente.id == identificador and incorporado
-                 or ruta.parent.parent == directorio / CARPETA_PAQUETES)
-        ]
-        if not incorporado and not bases:
-            raise ErrorManifiesto(f"El adaptador '{manifiesto.id_adaptador}' no está registrado en el laboratorio.")
+        manifiesto = _preparar_configuracion(manifiesto, directorio, existentes)
+        manifiesto.validar_parametros()
         if any(existente.id == manifiesto.id for _, existente in existentes):
             raise ErrorManifiesto(f"Ya existe un modelo con el identificador '{manifiesto.id}'.")
-        if len(bases) > 1:
-            raise ErrorManifiesto(f"Hay más de un manifiesto base para '{manifiesto.id_adaptador}'.")
-        if bases:
-            manifiesto = _completar_parametros(manifiesto, bases[0])
         _publicar_json(manifiesto, destino)
     return manifiesto, destino
+
+
+def preparar_configuracion(manifiesto: ManifiestoModelo, directorio: Path) -> ManifiestoModelo:
+    return _preparar_configuracion(manifiesto, directorio, manifiestos_validos(directorio))
+
+
+def _preparar_configuracion(
+    manifiesto: ManifiestoModelo, directorio: Path, existentes: list[tuple[Path, ManifiestoModelo]],
+) -> ManifiestoModelo:
+    identificador = manifiesto.id_adaptador
+    if manifiesto.origen is not None or identificador == ID_ADAPTADOR_DARTS:
+        return preparar_modelo_darts(manifiesto)
+
+    incorporado = identificador in ADAPTADORES
+    bases = [
+        existente for ruta, existente in existentes
+        if existente.id_adaptador == identificador
+        and (existente.id == identificador and incorporado or ruta.parent.parent == directorio / CARPETA_PAQUETES)
+    ]
+    if not incorporado and not bases:
+        raise ErrorManifiesto(f"El adaptador '{identificador}' no está registrado en el laboratorio.")
+    if len(bases) > 1:
+        raise ErrorManifiesto(f"Hay más de un manifiesto base para '{identificador}'.")
+    return _completar_parametros(manifiesto, bases[0]) if bases else manifiesto
 
 
 def _completar_parametros(manifiesto: ManifiestoModelo, base: ManifiestoModelo) -> ManifiestoModelo:

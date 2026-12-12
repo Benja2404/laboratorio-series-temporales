@@ -22,9 +22,15 @@ class ParametroModelo:
     minimo: int | float | None = None
     maximo: int | float | None = None
     opciones: tuple[str, ...] = ()
+    admite_nulo: bool = False
+    requerido: bool = False
 
     def validar(self, valor: object) -> ValorParametro:
         campo = f"El parámetro '{self.nombre}'"
+        if valor is None and self.requerido:
+            raise ErrorManifiesto(f"{campo} requiere un valor.")
+        if valor is None and self.admite_nulo:
+            return None
         if self.tipo in {"int", "float"}:
             numero = _numero(valor, self.tipo, campo)
             if self.minimo is not None and numero < self.minimo:
@@ -44,12 +50,20 @@ class ParametroModelo:
 
 
 @dataclass(frozen=True, slots=True)
+class OrigenBiblioteca:
+    biblioteca: str
+    clase: str
+    version: str
+
+
+@dataclass(frozen=True, slots=True)
 class ManifiestoModelo:
     version: int
     id: str
     nombre: str
     id_adaptador: str
     parametros: tuple[ParametroModelo, ...]
+    origen: OrigenBiblioteca | None = None
 
     def validar_parametros(self, valores: Mapping[str, object] | None = None) -> dict[str, ValorParametro]:
         """Valida los valores explícitos y completa los demás con sus predeterminados."""
@@ -63,12 +77,25 @@ class ManifiestoModelo:
             for parametro in self.parametros
         }
 
+    def con_parametros(self, valores: Mapping[str, object]) -> "ManifiestoModelo":
+        """Guarda los valores elegidos como predeterminados del manifiesto."""
+        efectivos = self.validar_parametros(valores)
+        parametros = tuple(
+            replace(parametro, predeterminado=efectivos[parametro.nombre], requerido=False)
+            for parametro in self.parametros
+        )
+        return replace(self, parametros=parametros)
+
 
 def manifiesto_json(manifiesto: ManifiestoModelo) -> dict:
     """Representa una configuración con el esquema JSON del catálogo."""
     parametros = []
     for parametro in manifiesto.parametros:
-        datos = {"name": parametro.nombre, "type": parametro.tipo, "default": parametro.predeterminado}
+        datos = {"name": parametro.nombre, "type": parametro.tipo}
+        if not parametro.requerido:
+            datos["default"] = parametro.predeterminado
+        if parametro.admite_nulo:
+            datos["nullable"] = True
         if parametro.minimo is not None:
             datos["min"] = parametro.minimo
         if parametro.maximo is not None:
@@ -76,8 +103,11 @@ def manifiesto_json(manifiesto: ManifiestoModelo) -> dict:
         if parametro.opciones:
             datos["options"] = list(parametro.opciones)
         parametros.append(datos)
-    return {"schema_version": manifiesto.version, "id": manifiesto.id, "name": manifiesto.nombre,
-            "adapter_id": manifiesto.id_adaptador, "parameters": parametros}
+    datos = {"schema_version": manifiesto.version, "id": manifiesto.id, "name": manifiesto.nombre,
+             "adapter_id": manifiesto.id_adaptador, "parameters": parametros}
+    if origen := manifiesto.origen:
+        datos["source"] = {"library": origen.biblioteca, "class": origen.clase, "version": origen.version}
+    return datos
 
 
 def leer_manifiesto(ruta: Path) -> ManifiestoModelo:
@@ -97,24 +127,37 @@ def leer_json_manifiesto(datos: bytes) -> ManifiestoModelo:
 
 def interpretar_manifiesto(contenido: object) -> ManifiestoModelo:
     """Valida un manifiesto leído del catálogo o del registro de una ejecución."""
-    datos = _campos(contenido, {"schema_version", "id", "name", "adapter_id"}, {"parameters"}, "Manifiesto")
-    if type(datos["schema_version"]) is not int or datos["schema_version"] != 1:
-        raise ErrorManifiesto("La versión admitida del esquema es 1 (schema_version).")
+    datos = _campos(contenido, {"schema_version", "id", "name", "adapter_id"}, {"parameters", "source"}, "Manifiesto")
+    version = datos["schema_version"]
+    if type(version) is not int or version not in (1, 2):
+        raise ErrorManifiesto("Las versiones admitidas del esquema son 1 y 2 (schema_version).")
+    origen = None
+    if version == 2:
+        fuente = _campos(datos.get("source"), {"library", "class", "version"}, set(), "Origen del modelo")
+        origen = OrigenBiblioteca(
+            _texto(fuente["library"], "library"), _texto(fuente["class"], "class"), _texto(fuente["version"], "version"),
+        )
+    elif "source" in datos:
+        raise ErrorManifiesto("El origen de biblioteca requiere la versión 2 del manifiesto.")
 
     lista = datos.get("parameters", [])
     if not isinstance(lista, list):
         raise ErrorManifiesto("El campo 'parameters' debe ser una lista.")
-    parametros = tuple(_leer_parametro(parametro) for parametro in lista)
+    parametros = tuple(_leer_parametro(parametro, version) for parametro in lista)
     if len({parametro.nombre for parametro in parametros}) != len(parametros):
         raise ErrorManifiesto("Hay nombres de parámetros duplicados.")
     return ManifiestoModelo(
-        1, _texto(datos["id"], "id"), _texto(datos["name"], "name"),
-        _texto(datos["adapter_id"], "adapter_id"), parametros,
+        version, _texto(datos["id"], "id"), _texto(datos["name"], "name"),
+        _texto(datos["adapter_id"], "adapter_id"), parametros, origen,
     )
 
 
-def _leer_parametro(objeto: object) -> ParametroModelo:
-    datos = _campos(objeto, {"name", "type", "default"}, {"min", "max", "options"}, "Parámetro")
+def _leer_parametro(objeto: object, version: int) -> ParametroModelo:
+    requeridos = {"name", "type", "default"} if version == 1 else {"name", "type"}
+    opcionales = {"min", "max", "options"}
+    if version == 2:
+        opcionales.update({"default", "nullable"})
+    datos = _campos(objeto, requeridos, opcionales, "Parámetro")
     nombre = _texto(datos["name"], "name")
     tipo = _texto(datos["type"], "type")
     if tipo not in {"int", "float", "bool", "str", "enum"}:
@@ -138,7 +181,15 @@ def _leer_parametro(objeto: object) -> ParametroModelo:
         if len(set(opciones)) != len(opciones):
             raise ErrorManifiesto(f"El parámetro '{nombre}' tiene opciones duplicadas.")
 
-    parametro = ParametroModelo(nombre, tipo, cast(ValorParametro, datos["default"]), minimo, maximo, opciones)
+    admite_nulo = datos.get("nullable", False)
+    if not isinstance(admite_nulo, bool):
+        raise ErrorManifiesto(f"El campo 'nullable' de '{nombre}' debe ser booleano.")
+    requerido = "default" not in datos
+    parametro = ParametroModelo(
+        nombre, tipo, cast(ValorParametro, datos.get("default")), minimo, maximo, opciones, admite_nulo, requerido,
+    )
+    if requerido:
+        return parametro
     return replace(parametro, predeterminado=parametro.validar(parametro.predeterminado))
 
 
