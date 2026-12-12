@@ -93,7 +93,17 @@ def publicar_ejecucion(ejecucion: EjecucionRegistrada, directorio: Path) -> str:
     for modelo in resultado.modelos:
         prefijo = modelo.modelo.manifiesto.id
         etiquetas[f"{prefijo}.estado"] = modelo.estado
-        parametros.update({f"{prefijo}.{clave}": valor for clave, valor in modelo.modelo.parametros})
+        efectivos = dict(modelo.modelo.parametros)
+        if modelo.ajuste_validado is not None:
+            efectivos.update(dict(modelo.ajuste_validado.parametros))
+            etiquetas[f"{prefijo}.ajuste"] = "automatico"
+            valores[f"{prefijo}.mae_validacion"] = modelo.ajuste_validado.mae_validacion
+        if modelo.modelo.optuna is not None:
+            etiquetas[f"{prefijo}.ajuste"] = "optuna"
+            parametros[f"{prefijo}.optuna_estrategia"] = modelo.modelo.optuna.estrategia
+            if modelo.ajuste_validado is not None:
+                valores[f"{prefijo}.optuna_ensayos"] = len(modelo.ajuste_validado.ensayos_optuna)
+        parametros.update({f"{prefijo}.{clave}": valor for clave, valor in efectivos.items()})
         if modelo.metricas is not None:
             valores[f"{prefijo}.mae"] = modelo.metricas.mae
             valores[f"{prefijo}.rmse"] = modelo.metricas.rmse

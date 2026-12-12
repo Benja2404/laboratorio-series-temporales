@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
-from laboratorio.evaluacion.metricas import MetricasPronostico
+from laboratorio.evaluacion.metricas import MetricasPronostico, calcular_aciertos, validar_tolerancia_porcentual
 from laboratorio.evaluacion.motor import ResultadoExperimento, ResultadoModelo, TiemposModelo, ejecutar_experimento
 from laboratorio.evaluacion.serializacion import (
     configuracion_json, pronosticos_csv, reconstruir_configuracion, reconstruir_series,
@@ -18,6 +18,7 @@ from laboratorio.evaluacion.trazabilidad import EntornoEjecucion, capturar_entor
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, leer_btcusdt_t01
 from laboratorio.fuentes.lectura import leer_tabla
 from laboratorio.modelos.catalogo import cargar_catalogo
+from laboratorio.modelos.contrato import AjusteValidado, EnsayoOptuna
 
 RUTA_EJECUCIONES = Path("data/ejecuciones")
 VERSION_ESQUEMA = 1
@@ -43,6 +44,59 @@ class ResumenEjecucion:
     run_id: str
     creada_utc: datetime | None
     estado: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoAciertoGuardado:
+    run_id: str
+    modelo_id: str
+    tolerancia_pct: float
+    aciertos: int
+    total: int
+
+
+def guardar_resultado_acierto(
+    ejecucion: EjecucionRegistrada, modelo_id: str, tolerancia_pct: float, directorio: Path,
+) -> ResultadoAciertoGuardado:
+    modelo = next((item for item in ejecucion.resultado.modelos if item.modelo.manifiesto.id == modelo_id), None)
+    if modelo is None or modelo.estado != "success" or modelo.pronostico is None:
+        raise ErrorRegistro("El modelo seleccionado no tiene un pronóstico evaluado en esta ejecución.")
+    tolerancia = validar_tolerancia_porcentual(tolerancia_pct)
+    aciertos = calcular_aciertos(ejecucion.resultado.observado, modelo.pronostico, tolerancia)
+    informe = ResultadoAciertoGuardado(ejecucion.run_id, modelo_id, tolerancia, aciertos.aciertos, aciertos.total)
+    ruta = _ruta_resultado_acierto(directorio, ejecucion.run_id, modelo_id)
+    try:
+        _publicar_json_atomico(ruta, {"schema_version": 1, **asdict(informe)})
+    except OSError as error:
+        raise ErrorRegistro("No se pudo guardar el resultado de acierto para esta ejecución.") from error
+    return informe
+
+
+def cargar_resultado_acierto(run_id: str, modelo_id: str, directorio: Path) -> ResultadoAciertoGuardado | None:
+    ruta = _ruta_resultado_acierto(directorio, run_id, modelo_id)
+    try:
+        datos = _leer_json(ruta.read_bytes())
+        version = datos.pop("schema_version")
+        if type(version) is not int or version != 1:
+            raise ValueError("Versión de resultado incompatible.")
+        informe = ResultadoAciertoGuardado(**datos)
+        if (informe.run_id, informe.modelo_id) != (run_id, modelo_id):
+            raise ValueError("El resultado no pertenece a la ejecución y al modelo seleccionados.")
+        validar_tolerancia_porcentual(informe.tolerancia_pct)
+        if (type(informe.aciertos) is not int or type(informe.total) is not int
+                or informe.total < 1 or not 0 <= informe.aciertos <= informe.total):
+            raise ValueError("Cantidad de aciertos inválida.")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ErrorRegistro("El resultado de acierto guardado no se pudo leer.") from error
+    return informe
+
+
+def _ruta_resultado_acierto(directorio: Path, run_id: str, modelo_id: str) -> Path:
+    _validar_id(run_id)
+    huella_modelo = sha256(modelo_id.encode("utf-8")).hexdigest()
+    return directorio / run_id / f"acierto-{huella_modelo}.json"
 
 
 def listar_ejecuciones(directorio: Path) -> tuple[ResumenEjecucion, ...]:
@@ -134,13 +188,17 @@ def _json(datos: dict) -> bytes:
 
 
 def _publicar_manifiesto(carpeta: Path, manifiesto: dict) -> None:
-    contenido = _json(manifiesto)
-    archivo = NamedTemporaryFile(dir=carpeta, prefix="manifest-", suffix=".tmp", delete=False)
+    _publicar_json_atomico(carpeta / "manifest.json", manifiesto)
+
+
+def _publicar_json_atomico(destino: Path, datos: dict) -> None:
+    contenido = _json(datos)
+    archivo = NamedTemporaryFile(dir=destino.parent, prefix="registro-", suffix=".tmp", delete=False)
     temporal = Path(archivo.name)
     try:
         with archivo:
             archivo.write(contenido)
-        temporal.replace(carpeta / "manifest.json")
+        temporal.replace(destino)
     finally:
         temporal.unlink(missing_ok=True)
 
@@ -151,7 +209,8 @@ def _resultados_json(resultado: ResultadoExperimento) -> dict:
         "preparacion_datos_segundos": resultado.preparacion_datos_segundos,
         "modelos": [
             {"id": modelo.modelo.manifiesto.id, "estado": modelo.estado, "motivo": modelo.motivo,
-             "metricas": asdict(modelo.metricas) if modelo.metricas else None, "tiempos": asdict(modelo.tiempos)}
+             "metricas": asdict(modelo.metricas) if modelo.metricas else None, "tiempos": asdict(modelo.tiempos),
+             **({"ajuste_validado": asdict(modelo.ajuste_validado)} if modelo.ajuste_validado else {})}
             for modelo in resultado.modelos
         ],
     }
@@ -234,7 +293,25 @@ def _cargar_resultado(artefactos: dict[str, bytes], entorno: EntornoEjecucion) -
         metricas = MetricasPronostico(**fila["metricas"]) if fila["metricas"] is not None else None
         if (pronostico is not None, metricas is not None) != (estado == "success", estado == "success"):
             raise ValueError("Los pronósticos y métricas no coinciden con el estado del modelo.")
-        modelos.append(ResultadoModelo(modelo, estado, TiemposModelo(**fila["tiempos"]), pronostico, metricas, fila["motivo"]))
+        ajuste = fila.get("ajuste_validado")
+        ajuste_esperado = estado == "success" and (modelo.ajuste_automatico or modelo.optuna is not None)
+        if (ajuste is not None) != ajuste_esperado:
+            raise ValueError("El ajuste automático registrado no coincide con el estado del modelo.")
+        ensayos = tuple(
+            EnsayoOptuna(ensayo["numero"], ensayo["rezagos"], ensayo["mae"], tuple(ensayo["mae_por_ventana"]))
+            for ensayo in ajuste.get("ensayos_optuna", ())
+        ) if ajuste is not None else ()
+        if bool(ensayos) != (estado == "success" and modelo.optuna is not None):
+            raise ValueError("Los ensayos de Optuna no coinciden con la configuración registrada.")
+        validado = AjusteValidado(
+            tuple((nombre, valor) for nombre, valor in ajuste["parametros"]),
+            ajuste["mae_validacion"],
+            tuple((inicio, fin) for inicio, fin in ajuste["ventanas_utc"]),
+            ensayos,
+        ) if ajuste is not None else None
+        modelos.append(ResultadoModelo(
+            modelo, estado, TiemposModelo(**fila["tiempos"]), pronostico, metricas, fila["motivo"], validado,
+        ))
     return ResultadoExperimento(
         configuracion=configuracion, observado=observado, modelos=tuple(modelos),
         filas_entrenamiento=datos["filas_entrenamiento"], preparacion_datos_segundos=datos["preparacion_datos_segundos"],

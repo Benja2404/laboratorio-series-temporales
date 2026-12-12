@@ -10,7 +10,7 @@ import re
 
 import pandas as pd
 
-from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, ModeloConfigurado
+from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, ConfiguracionOptuna, ModeloConfigurado
 from laboratorio.evaluacion.motor import ResultadoExperimento
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01
 from laboratorio.fuentes.lectura import OpcionesLectura
@@ -29,8 +29,12 @@ def _referencia(configuracion: ConfiguracionExperimento) -> dict[str, str | None
 def configuracion_json(configuracion: ConfiguracionExperimento) -> dict:
     datos = asdict(configuracion)
     datos["corte_utc"] = configuracion.corte_utc.isoformat()
-    datos["modelos"] = [{"manifiesto": manifiesto_json(modelo.manifiesto), "parametros": modelo.parametros}
-                        for modelo in configuracion.modelos]
+    datos["modelos"] = [
+        {"manifiesto": manifiesto_json(modelo.manifiesto), "parametros": modelo.parametros,
+         **({"ajuste_automatico": True} if modelo.ajuste_automatico else {}),
+         **({"optuna": asdict(modelo.optuna)} if modelo.optuna is not None else {})}
+        for modelo in configuracion.modelos
+    ]
     datos["referencia_datos"] = _referencia(configuracion)
     datos["transformacion"] = dict(TRANSFORMACION)
     datos["semilla"] = None
@@ -54,7 +58,9 @@ def reconstruir_configuracion(datos: dict) -> ConfiguracionExperimento:
     campos["opciones_lectura"] = OpcionesLectura(**lectura)
     campos["modelos"] = tuple(
         ModeloConfigurado(interpretar_manifiesto(modelo["manifiesto"]),
-                          tuple((nombre, valor) for nombre, valor in modelo["parametros"]))
+                          tuple((nombre, valor) for nombre, valor in modelo["parametros"]),
+                          ajuste_automatico=modelo.get("ajuste_automatico", False),
+                          optuna=ConfiguracionOptuna(**modelo["optuna"]) if "optuna" in modelo else None)
         for modelo in campos["modelos"]
     )
     configuracion = ConfiguracionExperimento(**campos)

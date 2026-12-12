@@ -10,12 +10,14 @@ import pandas as pd
 
 from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, ModeloConfigurado
 from laboratorio.evaluacion.metricas import MetricasPronostico, calcular_metricas
+from laboratorio.evaluacion.optimizacion import ajustar_ar_con_optuna
 from laboratorio.fuentes.binance import calendario_btcusdt_t01
 from laboratorio.fuentes.lectura import LecturaTabla
 from laboratorio.fuentes.preparacion import ParticionTemporal, particionar_serie
 from laboratorio.fuentes.validacion import validar_serie
 from laboratorio.modelos.catalogo import CatalogoModelos, ModeloCatalogado
-from laboratorio.modelos.contrato import AdaptadorEntrenable, AdaptadorEntrenableConHorizonte
+from laboratorio.modelos.contrato import AdaptadorEntrenable, AdaptadorEntrenableConHorizonte, AjusteValidado
+from laboratorio.modelos.referencia import AutorregresionLineal
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +35,7 @@ class ResultadoModelo:
     pronostico: pd.Series | None = None
     metricas: MetricasPronostico | None = None
     motivo: str | None = None
+    ajuste_validado: AjusteValidado | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +114,7 @@ def _ejecutar_modelo(
         return ResultadoModelo(modelo, "skipped", TiemposModelo(perf_counter() - inicio), motivo=motivo)
 
     ajuste = inferencia = preparacion = None
+    ajuste_validado = None
     etapa = "Preparación"
     try:
         valores = dict(modelo.parametros)
@@ -119,7 +123,12 @@ def _ejecutar_modelo(
         parametros = MappingProxyType(entrada.manifiesto.validar_parametros(valores))
         modelo = replace(modelo, parametros=tuple(parametros.items()))
         adaptador = entrada.adaptador()
+        ajustar_automatico = getattr(adaptador, "fit_automatico", None)
         entrenable = entrada.capacidades.fit_required
+        if modelo.ajuste_automatico and (not entrenable or not callable(ajustar_automatico)):
+            raise ValueError("El adaptador de este modelo no admite ajuste automático.")
+        if modelo.optuna is not None and not isinstance(adaptador, AutorregresionLineal):
+            raise ValueError("El ajuste con Optuna está disponible para la autorregresión lineal.")
         historial = particion.entrenamiento if entrada.capacidades.exogenous else particion.entrenamiento[[objetivo]]
         contexto = _copiar_historial(historial)
         entrenamiento = _copiar_historial(historial) if entrenable else None
@@ -130,7 +139,18 @@ def _ejecutar_modelo(
             etapa = "Ajuste"
             inicio_ajuste = perf_counter()
             try:
-                if entrada.capacidades.requiere_horizonte_ajuste:
+                if modelo.optuna is not None and isinstance(adaptador, AutorregresionLineal):
+                    ajuste_validado = ajustar_ar_con_optuna(
+                        adaptador, entrenamiento, objetivo=objetivo, horizonte=len(fechas), configuracion=modelo.optuna,
+                    )
+                    parametros = MappingProxyType(dict(ajuste_validado.parametros))
+                elif modelo.ajuste_automatico:
+                    ajuste_validado = ajustar_automatico(
+                        entrenamiento, objetivo=objetivo, parametros=parametros, horizonte=len(fechas),
+                    )
+                    if not isinstance(ajuste_validado, AjusteValidado):
+                        raise ValueError("El adaptador debe devolver la configuración elegida y su validación.")
+                elif entrada.capacidades.requiere_horizonte_ajuste:
                     cast(AdaptadorEntrenableConHorizonte, adaptador).fit(
                         entrenamiento, objetivo=objetivo, parametros=parametros, horizonte=len(fechas),
                     )
@@ -153,4 +173,7 @@ def _ejecutar_modelo(
         tiempos = TiemposModelo(preparacion if preparacion is not None else perf_counter() - inicio, ajuste, inferencia)
         return ResultadoModelo(modelo, "failed", tiempos, motivo=f"{etapa}. {detalle}")
 
-    return ResultadoModelo(modelo, "success", TiemposModelo(preparacion, ajuste, inferencia), pronostico.copy(), metricas)
+    return ResultadoModelo(
+        modelo, "success", TiemposModelo(preparacion, ajuste, inferencia), pronostico.copy(), metricas,
+        ajuste_validado=ajuste_validado,
+    )
