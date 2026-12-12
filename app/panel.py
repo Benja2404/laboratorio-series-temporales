@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC
 from hashlib import sha256
+from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,12 +13,16 @@ import pandas as pd
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
-from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, FuenteExperimento, ModeloConfigurado
+from laboratorio.evaluacion.configuracion import (
+    ConfiguracionExperimento, ConfiguracionOptuna, FuenteExperimento, ModeloConfigurado,
+)
 from laboratorio.evaluacion.exportacion import exportar_metricas_csv, exportar_pronosticos_csv
-from laboratorio.evaluacion.motor import ResultadoExperimento, ejecutar_experimento
+from laboratorio.evaluacion.metricas import calcular_aciertos
+from laboratorio.evaluacion.motor import ResultadoExperimento, ResultadoModelo, ejecutar_experimento
+from laboratorio.evaluacion.optimizacion import limite_rezagos_optuna, ventanas_optuna
 from laboratorio.evaluacion.registro import (
     EjecucionRegistrada, ErrorRegistro, ResumenEjecucion, RUTA_EJECUCIONES, cargar_ejecucion,
-    guardar_ejecucion, listar_ejecuciones, repetir_ejecucion,
+    cargar_resultado_acierto, guardar_ejecucion, guardar_resultado_acierto, listar_ejecuciones, repetir_ejecucion,
 )
 from laboratorio.evaluacion.seguimiento_mlflow import ErrorSeguimiento, RUTA_MLFLOW, enlace_publicacion, publicar_ejecucion
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, calendario_btcusdt_t01, leer_btcusdt_t01
@@ -33,9 +38,13 @@ from laboratorio.fuentes.preparacion import ParticionTemporal, particionar_serie
 from laboratorio.fuentes.validacion import UnidadFecha, ValidacionSerie, validar_serie
 from laboratorio.modelos.catalogo import ModeloCatalogado, cargar_catalogo
 from laboratorio.modelos.contrato import ValorParametro
-from laboratorio.modelos.importacion import FORMATOS_IMPORTACION, guardar_variante, importar_modelo
-from laboratorio.modelos.manifiesto import ParametroModelo
-from laboratorio.modelos.paquetes import instalar_paquete
+from laboratorio.modelos.darts import describir_modelo_darts, listar_modelos_darts
+from laboratorio.modelos.deepar import DeepAR, ventanas_de_validacion_deepar
+from laboratorio.modelos.importacion import (
+    FORMATOS_IMPORTACION, describir_modelo_tabular, guardar_variante, importar_modelo, preparar_configuracion,
+)
+from laboratorio.modelos.manifiesto import ManifiestoModelo, ParametroModelo, leer_json_manifiesto
+from laboratorio.modelos.paquetes import describir_paquete, instalar_paquete
 from laboratorio.modelos.referencia import AutorregresionLineal, validar_historial_autorregresivo
 
 RAIZ = Path(__file__).resolve().parents[1]
@@ -44,7 +53,10 @@ CLAVE_CONFIRMACION = "configuracion_experimento"
 CLAVE_RESULTADO = "resultado_experimento"
 CLAVE_EJECUCION = "ejecucion_registrada"
 CLAVE_HISTORIAL = "ejecucion_historial"
+CLAVE_RESULTADOS = "ejecucion_resultados"
+CLAVE_VISTA_LABORATORIO = "vista_laboratorio"
 CLAVE_REPETICION = "repeticion_reciente"
+TOLERANCIA_INICIAL_PCT = 1.0
 ETIQUETA_ARCHIVO = "Archivo local"
 ETIQUETA_BTCUSDT = "BTCUSDT · T01"
 SEPARADORES = {"Coma": ",", "Punto y coma": ";", "Tabulador": "\t", "Barra vertical": "|"}
@@ -202,29 +214,41 @@ def ajustar_parametro(parametro: ParametroModelo, clave: str) -> ValorParametro:
     etiquetas = {
         "rezagos": "Rezagos", "tendencia": "Tendencia", "neuronas": "Neuronas", "epocas": "Épocas", "semilla": "Semilla",
         "ventana_contexto": "Ventana máxima de contexto",
+        "theta": "Theta", "lags": "Rezagos", "seasonality_period": "Período estacional", "season_mode": "Modo estacional",
+        "n_estimators": "Número de árboles", "max_depth": "Profundidad máxima", "random_state": "Semilla",
+        "min_train_length": "Longitud mínima de entrenamiento", "output_chunk_length": "Longitud del bloque de salida",
+        "multi_models": "Modelo por paso",
     }
-    etiqueta = etiquetas.get(parametro.nombre, parametro.nombre)
+    etiqueta = etiquetas.get(parametro.nombre, parametro.nombre.replace("_", " ").capitalize()
+                             if parametro.admite_nulo or parametro.requerido else parametro.nombre)
     valor = parametro.predeterminado
+    ayuda = "Campo obligatorio." if parametro.requerido else None
     if parametro.tipo == "bool":
+        if parametro.requerido or parametro.admite_nulo:
+            return st.selectbox(etiqueta, (True, False), index=None if valor is None else int(not valor),
+                                format_func=lambda opcion: "Sí" if opcion else "No", key=clave, help=ayuda)
         return st.checkbox(etiqueta, value=valor, key=clave)
     if parametro.tipo == "enum":
-        return st.selectbox(etiqueta, parametro.opciones, index=parametro.opciones.index(valor), key=clave)
+        indice = None if valor is None else parametro.opciones.index(valor)
+        return st.selectbox(etiqueta, parametro.opciones, index=indice, key=clave, help=ayuda)
     if parametro.tipo == "str":
-        return st.text_input(etiqueta, value=valor, key=clave)
+        return st.text_input(etiqueta, value=valor, key=clave, help=ayuda)
 
     # Los controles numéricos del navegador representan enteros exactos hasta 2**53 - 1.
     if parametro.tipo == "int" and any(
         numero is not None and abs(numero) >= 2**53
         for numero in (valor, parametro.minimo, parametro.maximo)
     ):
-        texto = st.text_input(etiqueta, value=str(valor), key=clave)
+        texto = st.text_input(etiqueta, value=None if valor is None else str(valor), key=clave, help=ayuda)
+        if (parametro.requerido or parametro.admite_nulo) and not texto:
+            return None
         try:
             return int(texto)
         except ValueError as error:
             raise ValueError(f"Introduce un número entero en '{etiqueta}'.") from error
     paso = 1 if parametro.tipo == "int" else 0.01
     return st.number_input(etiqueta, min_value=parametro.minimo, max_value=parametro.maximo,
-                           value=valor, step=paso, key=clave)
+                           value=valor, step=paso, key=clave, help=ayuda)
 
 
 def seleccionar_modelos() -> list[ModeloCatalogado]:
@@ -271,22 +295,51 @@ def mostrar_alta_modelo() -> None:
 
 def mostrar_importacion_modelo() -> None:
     archivo = st.file_uploader(
-        "Archivo del modelo", type=[*FORMATOS_IMPORTACION, "zip"], key="archivo_modelo",
-        help="TXT, CSV y XLSX para configuraciones. ZIP con modelo.json y adaptador.py para un adaptador propio.",
+        "Archivo del modelo", type=[*FORMATOS_IMPORTACION, "json", "zip"], key="archivo_modelo",
+        help="TXT, CSV, XLSX y JSON para configuraciones. ZIP con modelo.json y adaptador.py para un modelo propio.",
     )
-    formato = Path(archivo.name).suffix.lower() if archivo is not None else ""
-    puede_importar = archivo is not None
+    if archivo is None:
+        st.button("Importar al catálogo", key="importar_modelo", disabled=True)
+        return
+
+    formato = Path(archivo.name).suffix.lower()
+    contenido = archivo.getvalue()
+    try:
+        if formato == ".zip":
+            base, trae_pesos = describir_paquete(contenido)
+        else:
+            base = leer_json_manifiesto(contenido) if formato == ".json" else describir_modelo_tabular(contenido, formato)
+            base = preparar_configuracion(base, RUTA_CATALOGO)
+    except (OSError, ValueError) as error:
+        st.error(str(error))
+        return
+    if formato == ".json":
+        mostrar_formulario_configuracion(base, importar=True)
+        return
+
+    huella = sha256(contenido).hexdigest()
+    st.markdown(f"**{base.nombre}**")
+    valores, errores = controles_de_modelo(base, f"archivo-{huella}")
+    cambios = {
+        parametro.nombre: valores[parametro.nombre] for parametro in base.parametros
+        if parametro.nombre in valores and valores[parametro.nombre] != parametro.predeterminado
+    }
+    for error in errores:
+        st.warning(error)
+    autorizado = True
     if formato == ".zip":
-        huella = sha256(archivo.getbuffer()).hexdigest()
-        puede_importar = st.checkbox(
+        if trae_pesos:
+            st.caption("El paquete declara un archivo de pesos preentrenados.")
+        autorizado = st.checkbox(
             "Confío en el código Python del paquete y autorizo su ejecución",
             key=f"autorizar_paquete-{huella}",
         )
-    if not st.button("Importar al catálogo", key="importar_modelo", disabled=not puede_importar):
+    if not st.button("Importar al catálogo", key="importar_modelo", disabled=not autorizado or bool(errores)):
         return
+    opciones = {"valores": cambios} if cambios else {}
     try:
         if formato == ".zip":
-            manifiesto, ruta = instalar_paquete(archivo.getvalue(), RUTA_CATALOGO)
+            manifiesto, ruta = instalar_paquete(contenido, RUTA_CATALOGO, **opciones)
             catalogo = cargar_catalogo(RUTA_CATALOGO)
             modelo = next((entrada for entrada in catalogo.modelos if entrada.manifiesto.id == manifiesto.id), None)
             if modelo is None or modelo.adaptador is None:
@@ -294,7 +347,7 @@ def mostrar_importacion_modelo() -> None:
                 st.warning(f"Paquete guardado. El modelo aún no está disponible. {detalle}")
                 return
         else:
-            _, ruta = importar_modelo(archivo.getvalue(), formato, RUTA_CATALOGO)
+            _, ruta = importar_modelo(contenido, formato, RUTA_CATALOGO, **opciones)
     except ValueError as error:
         st.error(str(error))
     except OSError:
@@ -305,6 +358,26 @@ def mostrar_importacion_modelo() -> None:
 
 
 def mostrar_formulario_modelo() -> None:
+    fuentes = ("Biblioteca Darts", "Catálogo local")
+    fuente = st.selectbox("Origen del modelo", fuentes, index=0 if find_spec("darts") else 1, key="origen_modelo_manual")
+    if fuente == "Biblioteca Darts":
+        try:
+            nombres = listar_modelos_darts()
+            nombre = st.selectbox(
+                "Modelo de Darts", nombres, index=None, placeholder="Busca por nombre", key="modelo_darts_nuevo",
+            )
+            if nombre is None:
+                return
+            with st.spinner("Consultando los parámetros del modelo…"):
+                ficha = describir_modelo_darts(nombre)
+        except ValueError as error:
+            st.info(str(error))
+            return
+        if ficha.opciones_avanzadas:
+            st.caption("Las opciones avanzadas sin controles conservan la configuración de Darts.")
+        mostrar_formulario_configuracion(ficha.manifiesto)
+        return
+
     try:
         catalogo = cargar_catalogo(RUTA_CATALOGO)
     except OSError:
@@ -313,7 +386,7 @@ def mostrar_formulario_modelo() -> None:
 
     bases = {}
     for modelo in catalogo.modelos:
-        if modelo.adaptador is None:
+        if modelo.adaptador is None or modelo.manifiesto.origen is not None:
             continue
         propio = modelo.manifiesto.id_adaptador
         if propio not in bases or modelo.es_base:
@@ -333,22 +406,37 @@ def mostrar_formulario_modelo() -> None:
     if elegido is None:
         return
     modelo = bases[elegido]
-    base = modelo.manifiesto
+    pesos = None
+    if modelo.capacidades is not None and modelo.capacidades.usa_pesos_preentrenados:
+        pesos = modelo.ruta_pesos.name if modelo.ruta_pesos else "Checkpoint definido por el adaptador"
+    mostrar_formulario_configuracion(modelo.manifiesto, pesos=pesos)
+
+
+def controles_de_modelo(base: ManifiestoModelo, clave: str) -> tuple[dict[str, ValorParametro], list[str]]:
+    if not base.parametros:
+        st.caption("Este modelo no tiene parámetros ajustables.")
+    valores = {}
+    errores = []
+    for parametro in base.parametros:
+        try:
+            valores[parametro.nombre] = ajustar_parametro(parametro, f"alta-parametro-{clave}-{parametro.nombre}")
+        except ValueError as error:
+            errores.append(str(error))
+    return valores, errores
+
+
+def mostrar_formulario_configuracion(
+    base: ManifiestoModelo, *, pesos: str | None = None, importar: bool = False,
+) -> None:
     clave = clave_de(base)
     with st.form(f"alta_modelo-{clave}"):
-        nombre = st.text_input("Nombre del modelo")
-        identificador = st.text_input("Identificador", help="Usa un identificador diferente al de los modelos del catálogo.")
-        if not base.parametros:
-            st.caption("Este modelo no tiene parámetros ajustables.")
-        valores = {}
-        errores = []
-        for parametro in base.parametros:
-            try:
-                valores[parametro.nombre] = ajustar_parametro(parametro, f"alta-parametro-{clave}-{parametro.nombre}")
-            except ValueError as error:
-                errores.append(str(error))
-        if modelo.capacidades is not None and modelo.capacidades.usa_pesos_preentrenados:
-            pesos = modelo.ruta_pesos.name if modelo.ruta_pesos else "Checkpoint definido por el adaptador"
+        nombre = st.text_input("Nombre del modelo", value=base.nombre if importar or base.origen else "")
+        identificador = st.text_input(
+            "Identificador", value=base.id if importar else "",
+            help="Usa un identificador diferente al de los modelos del catálogo.",
+        )
+        valores, errores = controles_de_modelo(base, clave)
+        if pesos:
             st.caption(f"Pesos preentrenados · {pesos}")
         guardar = st.form_submit_button("Guardar en el catálogo")
     for error in errores:
@@ -356,7 +444,8 @@ def mostrar_formulario_modelo() -> None:
     if not guardar or errores:
         return
     try:
-        _, ruta = guardar_variante(base, identificador, nombre, valores, RUTA_CATALOGO)
+        opciones = {"prefijo": "importado"} if importar else {}
+        _, ruta = guardar_variante(base, identificador, nombre, valores, RUTA_CATALOGO, **opciones)
     except ValueError as error:
         st.error(str(error))
     except OSError:
@@ -366,7 +455,33 @@ def mostrar_formulario_modelo() -> None:
         st.caption(f"Archivo generado · {ruta.name}")
 
 
-def parametrizar_modelos(modelos: list[ModeloCatalogado], filas_entrenamiento: int) -> tuple[ModeloConfigurado, ...]:
+def configurar_optuna(filas: int, horizonte: int, clave: str) -> ConfiguracionOptuna | None:
+    if find_spec("optuna") is None:
+        st.caption("Optuna está disponible al iniciar el perfil de CPU con el extra optuna.")
+        return None
+    if not st.toggle("Ajustar rezagos con Optuna", key=f"usar-optuna-{clave}"):
+        return None
+
+    limite = limite_rezagos_optuna(filas, horizonte)
+    if not limite:
+        raise ValueError(f"Optuna requiere al menos {horizonte + 3} observaciones de entrenamiento.")
+    estrategia = st.radio("Estrategia de búsqueda", ["grilla", "tpe"], horizontal=True, key=f"estrategia-optuna-{clave}",
+                           format_func={"grilla": "Grilla", "tpe": "TPE"}.get)
+    maximo = st.number_input(
+        "Máximo de rezagos", min_value=1, max_value=limite, value=min(7, limite), key=f"rezagos-optuna-{clave}-{limite}",
+    )
+    ensayos = (
+        st.number_input("Número de ensayos", min_value=1, value=12, key=f"ensayos-optuna-{clave}")
+        if estrategia == "tpe" else None
+    )
+    st.caption(f"{maximo if ensayos is None else ensayos} ensayos · MAE en "
+               f"{ventanas_optuna(filas, horizonte)} ventanas anteriores al corte.")
+    return ConfiguracionOptuna(estrategia, maximo, ensayos)
+
+
+def parametrizar_modelos(
+    modelos: list[ModeloCatalogado], filas_entrenamiento: int, horizonte: int,
+) -> tuple[ModeloConfigurado, ...]:
     configurados = []
     for modelo in modelos:
         manifiesto = modelo.manifiesto
@@ -374,18 +489,30 @@ def parametrizar_modelos(modelos: list[ModeloCatalogado], filas_entrenamiento: i
         if not manifiesto.parametros:
             st.caption("Sin parámetros ajustables.")
         clave = clave_de(manifiesto)
+        automatico = modelo.adaptador is DeepAR and st.toggle("Ajuste automático", value=True, key=f"auto-{clave}")
         try:
-            valores = {
-                parametro.nombre: ajustar_parametro(parametro, f"parametro-{clave}-{parametro.nombre}")
-                for parametro in manifiesto.parametros
-            }
+            optuna = configurar_optuna(filas_entrenamiento, horizonte, clave) if modelo.adaptador is AutorregresionLineal else None
+            if automatico:
+                ventanas = ventanas_de_validacion_deepar(filas_entrenamiento, horizonte)
+                if not ventanas:
+                    minimo = max(3, horizonte + 1) + horizonte
+                    raise ValueError(f"El ajuste automático necesita al menos {minimo} observaciones de entrenamiento.")
+                st.caption("Elige épocas y rezagos por MAE en ventanas anteriores al corte.")
+                valores = {}
+            elif optuna is not None:
+                valores = {"rezagos": 1}
+            else:
+                valores = {
+                    parametro.nombre: ajustar_parametro(parametro, f"parametro-{clave}-{parametro.nombre}")
+                    for parametro in manifiesto.parametros
+                }
             valores = manifiesto.validar_parametros(valores)
             if modelo.adaptador is AutorregresionLineal:
                 validar_historial_autorregresivo(filas_entrenamiento, valores)
         except ValueError as error:
             st.warning(str(error))
         else:
-            configurados.append(ModeloConfigurado(manifiesto, tuple(valores.items())))
+            configurados.append(ModeloConfigurado(manifiesto, tuple(valores.items()), ajuste_automatico=automatico, optuna=optuna))
     return tuple(configurados)
 
 
@@ -540,12 +667,48 @@ def mostrar_comparacion(
             if modelo.motivo:
                 st.warning(f"{nombre} · {modelo.motivo}")
         st.dataframe(filas, hide_index=True, width="stretch")
+        for modelo in resultado.modelos:
+            mostrar_ajuste_validado(modelo)
         st.caption(f"{len(resultado.observado)} observaciones de prueba · {resultado.dispositivo} · "
                    f"Preparación de datos: {resultado.preparacion_datos_segundos:.4f} s")
         if run_id:
             st.caption(f"Ejecución guardada · {run_id}")
+            if not graficos:
+                st.button(
+                    "Ver resultados por modelo", key=f"resultados-experimento-{run_id}",
+                    on_click=abrir_ejecucion_en, args=("Resultados", CLAVE_RESULTADOS, run_id),
+                )
         if graficos:
             mostrar_graficos_comparacion(pd.DataFrame(filas))
+
+
+def mostrar_ajuste_validado(modelo: ResultadoModelo) -> None:
+    ajuste = modelo.ajuste_validado
+    if ajuste is None:
+        return
+    parametros = dict(ajuste.parametros)
+    nombre = modelo.modelo.manifiesto.nombre
+    if modelo.modelo.optuna is not None:
+        estrategia = "Grilla" if modelo.modelo.optuna.estrategia == "grilla" else "TPE"
+        st.caption(f"{nombre} · Optuna ({estrategia}) · Rezagos elegidos: {parametros['rezagos']} · "
+                   f"MAE de validación {ajuste.mae_validacion:,.2f}")
+        columnas = [
+            f"{fecha_visible(pd.Timestamp(inicio))} a {fecha_visible(pd.Timestamp(fin))}"
+            for inicio, fin in ajuste.ventanas_utc
+        ]
+        with st.expander(f"Ensayos de Optuna · {nombre}"):
+            st.dataframe([
+                {"Ensayo": ensayo.numero, "Rezagos": ensayo.rezagos, "MAE medio": ensayo.mae,
+                 **dict(zip(columnas, ensayo.mae_por_ventana, strict=True))}
+                for ensayo in ajuste.ensayos_optuna
+            ], hide_index=True, width="stretch")
+        return
+    maximo = parametros["rezagos_maximos"]
+    rezagos = f"Rezagos 1–{maximo}" if maximo is not None else "Rezagos de GluonTS"
+    st.caption(
+        f"{nombre} · Ajuste automático · {parametros['epocas']} épocas · {rezagos} · "
+        f"MAE de validación {ajuste.mae_validacion:,.2f} en {len(ajuste.ventanas_utc)} ventanas"
+    )
 
 
 def mostrar_graficos_comparacion(tabla: pd.DataFrame) -> None:
@@ -665,7 +828,7 @@ def configurar_experimento(
         except ValueError as error:
             st.warning(str(error))
             return None, None
-        configurados = parametrizar_modelos(modelos, len(particion.entrenamiento))
+        configurados = parametrizar_modelos(modelos, len(particion.entrenamiento), horizonte)
         if not modelos:
             st.info("Selecciona al menos un modelo para preparar el experimento.")
         if not modelos or len(configurados) != len(modelos):
@@ -697,21 +860,26 @@ def mostrar_experimento() -> None:
             st.info("Selecciona una fuente y las columnas de fecha y objetivo para ver la serie.")
 
 
-def etiqueta_ejecucion(resumen: ResumenEjecucion) -> str:
+def abrir_ejecucion_en(vista: str, clave: str, run_id: str) -> None:
+    st.session_state[CLAVE_VISTA_LABORATORIO] = vista
+    st.session_state[clave] = run_id
+
+
+def etiqueta_ejecucion(resumen: ResumenEjecucion, *, id_completo: bool = False) -> str:
     estados = {"complete": "Completa", "incomplete": "Incompleta", "unavailable": "No disponible"}
+    identificador = resumen.run_id if id_completo else resumen.run_id[:8]
     if resumen.creada_utc is None:
-        return f"{estados[resumen.estado]} · {resumen.run_id[:8]}"
+        return f"{estados[resumen.estado]} · {identificador}"
     try:
         zona = ZoneInfo(st.context.timezone or "UTC")
     except ZoneInfoNotFoundError:
         zona = UTC
     fecha = resumen.creada_utc.astimezone(zona).strftime("%d/%m/%Y %H:%M %Z")
-    return f"{fecha} · {estados[resumen.estado]} · {resumen.run_id[:8]}"
+    return f"{fecha} · {estados[resumen.estado]} · {identificador}"
 
 
 def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
     resultado = ejecucion.resultado
-    configuracion = resultado.configuracion
     modelos = [modelo for modelo in resultado.modelos if modelo.pronostico is not None]
     nombres = Counter(["Observado", *(modelo.modelo.manifiesto.nombre for modelo in modelos)])
     series = {"Observado": resultado.observado}
@@ -723,8 +891,14 @@ def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
         series[nombre] = modelo.pronostico
 
     tabla = pd.DataFrame(series)
-    tabla.index.name = "fecha"
-    datos = tabla.reset_index().melt("fecha", var_name="serie", value_name="valor")
+    st.subheader("Observados y pronósticos")
+    mostrar_grafico_pronosticos(tabla, resultado.configuracion)
+    with st.expander("Valores por fecha"):
+        st.dataframe(tabla.rename_axis("Fecha (UTC)"), width="stretch")
+
+
+def mostrar_grafico_pronosticos(tabla: pd.DataFrame, configuracion: ConfiguracionExperimento) -> None:
+    datos = tabla.rename_axis("fecha").reset_index().melt("fecha", var_name="serie", value_name="valor")
     datos["fecha_utc"] = datos["fecha"].map(pd.Timestamp.isoformat)
     objetivo = etiquetas_columnas([configuracion.columna_objetivo])[configuracion.columna_objetivo]
     if configuracion.fuente == "btcusdt_t01" and configuracion.columna_objetivo == "close":
@@ -743,7 +917,7 @@ def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
                 "mark": {"type": "line", "point": True},
                 "encoding": {
                     "x": x, "y": y,
-                    "color": {"field": "serie", "type": "nominal", "title": None, "sort": list(series)},
+                    "color": {"field": "serie", "type": "nominal", "title": None, "sort": list(tabla.columns)},
                     "tooltip": [
                         {"field": "fecha_utc", "type": "nominal", "title": "Fecha (UTC)"},
                         {"field": "serie", "type": "nominal", "title": "Serie"},
@@ -753,17 +927,24 @@ def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
             },
         ],
     }
-    st.subheader("Observados y pronósticos")
     st.vega_lite_chart(datos, spec, width="stretch", alt=f"Observaciones y pronósticos de {objetivo} por fecha UTC")
-    with st.expander("Valores por fecha"):
-        st.dataframe(tabla.rename_axis("Fecha (UTC)"), width="stretch")
 
 
 def mostrar_configuracion_guardada(configuracion: ConfiguracionExperimento) -> None:
     filas = [
         {"Modelo": modelo.manifiesto.nombre, "Parámetro": "Rezagos" if nombre == "rezagos" else nombre, "Valor": str(valor)}
         for modelo in configuracion.modelos for nombre, valor in modelo.parametros
+        if modelo.optuna is None and not (modelo.ajuste_automatico and nombre == "epocas")
     ]
+    for modelo in configuracion.modelos:
+        if modelo.optuna is not None:
+            configurado = modelo.optuna
+            parametros = {"Estrategia Optuna": configurado.estrategia, "Máximo de rezagos": configurado.max_rezagos,
+                          "Ensayos Optuna": configurado.ensayos or configurado.max_rezagos, "Semilla Optuna": configurado.semilla}
+            filas.extend(
+                {"Modelo": modelo.manifiesto.nombre, "Parámetro": nombre, "Valor": str(valor)}
+                for nombre, valor in parametros.items()
+            )
     if filas:
         with st.expander("Parámetros utilizados"):
             st.dataframe(filas, hide_index=True, width="stretch")
@@ -787,6 +968,95 @@ def mostrar_resultados_guardados(ejecucion: EjecucionRegistrada) -> None:
     tabla = pd.read_csv(BytesIO(contenido), encoding="utf-8-sig", dtype=str, keep_default_na=False)
     st.caption(archivo)
     st.dataframe(tabla, hide_index=True, width="stretch", alt=f"Contenido de {archivo}")
+
+
+def mostrar_resultados_individuales() -> None:
+    st.title("Resultados por modelo")
+    directorio = RAIZ / RUTA_EJECUCIONES
+    try:
+        ejecuciones = {item.run_id: item for item in listar_ejecuciones(directorio) if item.estado == "complete"}
+    except ErrorRegistro as error:
+        st.error(str(error))
+        return
+    if not ejecuciones:
+        st.info("Ejecuta un experimento para consultar sus resultados aquí.")
+        return
+
+    if st.session_state.get(CLAVE_RESULTADOS) not in ejecuciones:
+        st.session_state.pop(CLAVE_RESULTADOS, None)
+    run_id = st.selectbox(
+        "Ejecución guardada", tuple(ejecuciones), key=CLAVE_RESULTADOS,
+        format_func=lambda clave: etiqueta_ejecucion(ejecuciones[clave], id_completo=True),
+    )
+    try:
+        ejecucion = cargar_ejecucion(run_id, directorio)
+    except ErrorRegistro as error:
+        st.warning(str(error))
+        return
+
+    modelos = {item.modelo.manifiesto.id: item for item in ejecucion.resultado.modelos}
+    identificador = st.selectbox(
+        "Modelo", tuple(modelos), key=f"modelo-resultado-{run_id}",
+        format_func=lambda clave: f"{modelos[clave].modelo.manifiesto.nombre} · {clave}",
+    )
+    st.button(
+        "Ver ejecución en Historial", key=f"historial-desde-resultados-{run_id}",
+        on_click=abrir_ejecucion_en, args=("Historial", CLAVE_HISTORIAL, run_id),
+    )
+    mostrar_aciertos_modelo(ejecucion, modelos[identificador], directorio)
+
+
+def mostrar_aciertos_modelo(
+    ejecucion: EjecucionRegistrada, modelo: ResultadoModelo, directorio: Path,
+) -> None:
+    manifiesto = modelo.modelo.manifiesto
+    if modelo.estado != "success" or modelo.pronostico is None or modelo.metricas is None:
+        st.warning(modelo.motivo or "Este modelo no produjo un pronóstico evaluado en la ejecución seleccionada.")
+        return
+
+    mostrar_ajuste_validado(modelo)
+    clave = clave_de(ejecucion.run_id, manifiesto.id)
+    try:
+        guardado = cargar_resultado_acierto(ejecucion.run_id, manifiesto.id, directorio)
+    except ErrorRegistro as error:
+        st.warning(str(error))
+        guardado = None
+    tolerancia_inicial = guardado.tolerancia_pct if guardado else TOLERANCIA_INICIAL_PCT
+    izquierda, derecha = st.columns([2, 1], vertical_alignment="bottom")
+    with izquierda:
+        tolerancia = st.number_input(
+            "Tolerancia de error (%)", min_value=0.0, value=float(tolerancia_inicial), step=0.1,
+            key=f"tolerancia-acierto-{clave}",
+            help="Un pronóstico cuenta como acierto si su error absoluto está dentro de este porcentaje "
+                 "del valor observado. Si el observado es cero, solo acierta un pronóstico igual a cero.",
+        )
+    with derecha:
+        guardar = st.button("Guardar resultado", key=f"guardar-acierto-{clave}")
+
+    observado = ejecucion.resultado.observado
+    try:
+        aciertos = calcular_aciertos(observado, modelo.pronostico, tolerancia)
+        if guardar:
+            guardado = guardar_resultado_acierto(ejecucion, manifiesto.id, tolerancia, directorio)
+            st.success("Resultado guardado para este modelo y ejecución.")
+    except ValueError as error:
+        st.error(str(error))
+        return
+    if guardado and guardado.tolerancia_pct == tolerancia and not guardar:
+        st.caption("Tolerancia guardada para este modelo y ejecución.")
+
+    acierto, mae, rmse = st.columns(3)
+    acierto.metric("Acierto", f"{aciertos.porcentaje:.1f} %")
+    acierto.caption(f"{aciertos.aciertos} de {aciertos.total} fechas dentro de la tolerancia")
+    mae.metric("MAE", f"{modelo.metricas.mae:,.4f}")
+    rmse.metric("RMSE", f"{modelo.metricas.rmse:,.4f}")
+
+    tabla = pd.DataFrame({"Observado": observado, "Pronosticado": modelo.pronostico})
+    mostrar_grafico_pronosticos(tabla, ejecucion.resultado.configuracion)
+    tabla["Error absoluto"] = aciertos.error_absoluto
+    tabla["Error (%)"] = aciertos.error_porcentual.replace(float("inf"), float("nan"))
+    tabla["Acierto"] = aciertos.dentro_de_tolerancia.map({True: "Sí", False: "No"})
+    st.dataframe(tabla.rename_axis("Fecha (UTC)"), width="stretch")
 
 
 def solicitar_repeticion(ejecucion: EjecucionRegistrada, directorio: Path) -> None:
@@ -865,6 +1135,10 @@ def mostrar_historial() -> None:
     st.subheader(configuracion.nombre or "Serie temporal")
     st.caption(f"Objetivo: {configuracion.columna_objetivo} · Corte: {corte} UTC · "
                f"{resultado.filas_entrenamiento} observaciones de entrenamiento · Horizonte: {configuracion.horizonte}")
+    st.button(
+        "Ver resultados por modelo", key=f"resultados-historial-{run_id}",
+        on_click=abrir_ejecucion_en, args=("Resultados", CLAVE_RESULTADOS, run_id),
+    )
     if run_id == repetida:
         st.success("Repetición guardada como una ejecución nueva.")
     if ejecucion.parent_run_id:
@@ -884,11 +1158,16 @@ def mostrar_historial() -> None:
 
 
 def mostrar_panel() -> None:
-    experimento, historial = st.tabs(["Experimento", "Historial"], key="vista_laboratorio")
+    experimento, historial, resultados = st.tabs(
+        ["Experimento", "Historial", "Resultados"], key=CLAVE_VISTA_LABORATORIO, on_change="rerun",
+    )
     with experimento:
         mostrar_experimento()
     with historial:
         mostrar_historial()
+    if resultados.open:
+        with resultados:
+            mostrar_resultados_individuales()
 
 
 mostrar_panel()
