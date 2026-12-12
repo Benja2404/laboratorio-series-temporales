@@ -3,16 +3,27 @@
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 import random
+from statistics import mean
 from tempfile import TemporaryDirectory
 from threading import Lock
 
 import numpy as np
 import pandas as pd
 
-from laboratorio.modelos.contrato import CapacidadesModelo, ValorParametro
+from laboratorio.evaluacion.metricas import calcular_metricas
+from laboratorio.modelos.contrato import AjusteValidado, CapacidadesModelo, ValorParametro
 
 
 _rng = Lock()
+_CANDIDATOS = ((3, None), (15, None), (30, None), (30, 7))
+
+
+def ventanas_de_validacion_deepar(filas: int, horizonte: int) -> int:
+    """Reserva hasta dos horizontes consecutivos dentro del historial disponible."""
+    if horizonte < 1:
+        raise ValueError("El horizonte debe ser un entero positivo.")
+    minimo_ajuste = max(3, horizonte + 1)
+    return max(0, min(2, (filas - minimo_ajuste) // horizonte))
 
 
 @contextmanager
@@ -45,6 +56,7 @@ class DeepAR:
         objetivo: str,
         parametros: Mapping[str, ValorParametro],
         horizonte: int,
+        rezagos: int | None = None,
     ) -> None:
         from gluonts.dataset.common import ListDataset
 
@@ -77,6 +89,7 @@ class DeepAR:
                 freq=periodos.freqstr,
                 prediction_length=horizonte,
                 hidden_size=int(parametros["neuronas"]),
+                lags_seq=list(range(1, rezagos + 1)) if rezagos is not None else None,
                 num_batches_per_epoch=10,
                 trainer_kwargs={
                     "accelerator": "cpu",
@@ -94,6 +107,39 @@ class DeepAR:
         self.frecuencia = frecuencia
         self.ultimo_periodo = periodos[-1]
         self.ultima_fecha = entrenamiento.index[-1]
+
+    def fit_automatico(
+        self, entrenamiento: pd.DataFrame, *, objetivo: str, parametros: Mapping[str, ValorParametro], horizonte: int,
+    ) -> AjusteValidado:
+        cantidad = ventanas_de_validacion_deepar(len(entrenamiento), horizonte)
+        if not cantidad:
+            minimo = max(3, horizonte + 1) + horizonte
+            raise ValueError(f"El ajuste automático de DeepAR necesita al menos {minimo} observaciones de entrenamiento.")
+
+        primer_inicio = len(entrenamiento) - cantidad * horizonte
+        ventanas = [
+            (entrenamiento.iloc[:inicio], entrenamiento[objetivo].iloc[inicio:inicio + horizonte])
+            for inicio in range(primer_inicio, len(entrenamiento), horizonte)
+        ]
+        resultados = []
+        for epocas, rezagos in _CANDIDATOS:
+            candidato = {**parametros, "epocas": epocas}
+            errores = []
+            for historial, observado in ventanas:
+                prueba = DeepAR()
+                prueba.fit(historial, objetivo=objetivo, parametros=candidato, horizonte=horizonte, rezagos=rezagos)
+                pronostico = prueba.predict(historial, objetivo=objetivo, fechas_futuras=observado.index, parametros=candidato)
+                errores.append(calcular_metricas(observado, pronostico).mae)
+            resultados.append((mean(errores), epocas, rezagos))
+
+        mae, epocas, rezagos = min(resultados, key=lambda candidato: candidato[0])
+        efectivos = {**parametros, "epocas": epocas}
+        self.fit(entrenamiento, objetivo=objetivo, parametros=efectivos, horizonte=horizonte, rezagos=rezagos)
+        return AjusteValidado(
+            tuple({**efectivos, "rezagos_maximos": rezagos}.items()),
+            mae,
+            tuple((validacion.index[0].isoformat(), validacion.index[-1].isoformat()) for _, validacion in ventanas),
+        )
 
     def predict(
         self,

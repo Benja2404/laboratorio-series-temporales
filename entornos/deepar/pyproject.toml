@@ -8,5 +8,8 @@ dependencies = [
     "timesfm[torch]==2.0.2",
 ]
 
+[project.optional-dependencies]
+optuna = ["optuna==5.1.0"]
+
 [tool.uv.sources]
 laboratorio-series-temporales = { path = "../..", editable = true }

@@ -6,7 +6,23 @@ from typing import ClassVar, Protocol
 
 import pandas as pd
 
-type ValorParametro = bool | int | float | str
+type ValorParametro = bool | int | float | str | None
+
+
+@dataclass(frozen=True, slots=True)
+class EnsayoOptuna:
+    numero: int
+    rezagos: int
+    mae: float
+    mae_por_ventana: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AjusteValidado:
+    parametros: tuple[tuple[str, ValorParametro], ...]
+    mae_validacion: float
+    ventanas_utc: tuple[tuple[str, str], ...]
+    ensayos_optuna: tuple[EnsayoOptuna, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
