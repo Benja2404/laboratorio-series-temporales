@@ -43,6 +43,7 @@ from laboratorio.modelos.deepar import DeepAR, ventanas_de_validacion_deepar
 from laboratorio.modelos.importacion import (
     FORMATOS_IMPORTACION, describir_modelo_tabular, guardar_variante, importar_modelo, preparar_configuracion,
 )
+from laboratorio.modelos.kronos import KronosMini, columnas_kronos
 from laboratorio.modelos.manifiesto import ManifiestoModelo, ParametroModelo, leer_json_manifiesto
 from laboratorio.modelos.paquetes import describir_paquete, instalar_paquete
 from laboratorio.modelos.referencia import AutorregresionLineal, validar_historial_autorregresivo
@@ -816,10 +817,20 @@ def configurar_experimento(
         st.subheader("Modelos")
         modelos = seleccionar_modelos()
         contexto = ()
-        if any(modelo.capacidades and modelo.capacidades.exogenous for modelo in modelos):
-            contexto = tuple(st.multiselect("Variables de entrada históricas", tabla.columns.drop([fecha, objetivo]),
-                                             key=f"contexto-{clave}"))
-        elif modelos:
+        usa_kronos = any(modelo.adaptador is KronosMini for modelo in modelos)
+        if usa_kronos:
+            try:
+                columnas = columnas_kronos(tabla.columns.drop(fecha), objetivo)
+            except ValueError as error:
+                st.warning(str(error))
+            else:
+                contexto = tuple(columna for columna in columnas if columna != objetivo)
+                st.caption("Velas históricas de Kronos-mini · " + ", ".join(columnas))
+        if any(modelo.adaptador is not KronosMini and modelo.capacidades and modelo.capacidades.exogenous for modelo in modelos):
+            extras = st.multiselect("Variables de entrada históricas", tabla.columns.drop([fecha, objetivo]),
+                                    key=f"contexto-{clave}")
+            contexto = tuple(dict.fromkeys((*contexto, *extras)))
+        elif modelos and not usa_kronos:
             st.caption("Los modelos seleccionados usan el historial de la variable objetivo.")
 
         try:
