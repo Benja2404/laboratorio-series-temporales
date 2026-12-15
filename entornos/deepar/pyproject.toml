@@ -10,6 +10,7 @@ dependencies = [
 
 [project.optional-dependencies]
 optuna = ["optuna==5.1.0"]
+kronos = ["einops==0.8.1"]
 
 [tool.uv.sources]
 laboratorio-series-temporales = { path = "../..", editable = true }

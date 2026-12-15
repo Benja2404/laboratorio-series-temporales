@@ -8,6 +8,7 @@ from pathlib import Path
 
 from laboratorio.modelos.contrato import AdaptadorModelo, CapacidadesModelo
 from laboratorio.modelos.darts import ID_ADAPTADOR_DARTS, adaptador_darts, normalizar_modelo_darts
+from laboratorio.modelos.kronos import KronosMini, archivos_faltantes_kronos
 from laboratorio.modelos.manifiesto import ManifiestoModelo, leer_manifiesto
 from laboratorio.modelos.paquetes import (
     CARPETA_PAQUETES, NOMBRE_ADAPTADOR, cargar_adaptador, pesos_del_paquete, rutas_manifiestos,
@@ -117,6 +118,9 @@ def _vincular_adaptador(
     faltantes = [dependencia for dependencia in capacidades.dependencias if not _disponible(dependencia)]
     if faltantes:
         motivo = f"Dependencias no instaladas ({', '.join(faltantes)})."
+        return ModeloCatalogado(manifiesto, None, capacidades, motivo)
+    if adaptador is KronosMini and archivos_faltantes_kronos():
+        motivo = "Faltan los archivos del predictor o del tokenizador en data/modelos/kronos-mini. Consulta el README."
         return ModeloCatalogado(manifiesto, None, capacidades, motivo)
 
     if not callable(getattr(adaptador, "predict", None)):
