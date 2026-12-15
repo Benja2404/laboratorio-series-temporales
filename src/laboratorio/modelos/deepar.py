@@ -1,20 +1,17 @@
 """Adaptador de DeepAR de GluonTS para pronósticos puntuales en CPU."""
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
-import random
+from collections.abc import Mapping
 from statistics import mean
 from tempfile import TemporaryDirectory
-from threading import Lock
 
 import numpy as np
 import pandas as pd
 
 from laboratorio.evaluacion.metricas import calcular_metricas
+from laboratorio.modelos.aleatoriedad import usar_semilla
 from laboratorio.modelos.contrato import AjusteValidado, CapacidadesModelo, ValorParametro
 
 
-_rng = Lock()
 _CANDIDATOS = ((3, None), (15, None), (30, None), (30, 7))
 
 
@@ -24,24 +21,6 @@ def ventanas_de_validacion_deepar(filas: int, horizonte: int) -> int:
         raise ValueError("El horizonte debe ser un entero positivo.")
     minimo_ajuste = max(3, horizonte + 1)
     return max(0, min(2, (filas - minimo_ajuste) // horizonte))
-
-
-@contextmanager
-def _usar_semilla(semilla: int) -> Iterator[None]:
-    """Aísla el estado aleatorio de PyTorch, NumPy y Python entre corridas."""
-    import torch
-
-    with _rng, torch.random.fork_rng(devices=[]):
-        estado_numpy = np.random.get_state()
-        estado_python = random.getstate()
-        try:
-            torch.random.default_generator.manual_seed(semilla)
-            np.random.seed(semilla)
-            random.seed(semilla)
-            yield
-        finally:
-            np.random.set_state(estado_numpy)
-            random.setstate(estado_python)
 
 
 class DeepAR:
@@ -84,7 +63,7 @@ class DeepAR:
 
         datos = ListDataset([{"start": periodos[0], "target": valores}], freq=periodos.freqstr)
         semilla = int(parametros["semilla"])
-        with _usar_semilla(semilla), TemporaryDirectory(prefix="laboratorio-deepar-") as carpeta:
+        with usar_semilla(semilla), TemporaryDirectory(prefix="laboratorio-deepar-") as carpeta:
             estimador = DeepAREstimator(
                 freq=periodos.freqstr,
                 prediction_length=horizonte,
@@ -156,7 +135,7 @@ class DeepAR:
         if len(fechas_futuras) != self.predictor.prediction_length or not (esperadas == fechas_futuras).all():
             raise ValueError("Las fechas de prueba deben continuar la frecuencia y el horizonte usados por DeepAR.")
 
-        with _usar_semilla(int(parametros["semilla"])):
+        with usar_semilla(int(parametros["semilla"])):
             pronostico = next(self.predictor.predict(self.datos))
         if pronostico.start_date != self.ultimo_periodo + 1:
             raise ValueError("DeepAR generó el pronóstico para un origen distinto al esperado.")
