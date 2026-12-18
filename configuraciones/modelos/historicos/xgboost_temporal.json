@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "id": "xgboost_temporal",
+  "name": "XGBoost temporal",
+  "adapter_id": "xgboost_temporal",
+  "parameters": [
+    {
+      "name": "grupo",
+      "type": "enum",
+      "default": "F0",
+      "options": [
+        "F0",
+        "F1",
+        "F2",
+        "F3"
+      ]
+    },
+    {
+      "name": "frecuencia",
+      "type": "enum",
+      "default": "mensual",
+      "options": [
+        "mensual",
+        "diaria"
+      ]
+    },
+    {
+      "name": "diferencia",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "name": "profundidad",
+      "type": "int",
+      "default": 3,
+      "min": 2,
+      "max": 5
+    },
+    {
+      "name": "tasa",
+      "type": "float",
+      "default": 0.05,
+      "min": 0.01,
+      "max": 0.15
+    },
+    {
+      "name": "arboles",
+      "type": "int",
+      "default": 100,
+      "min": 50,
+      "max": 300
+    },
+    {
+      "name": "l2",
+      "type": "float",
+      "default": 1,
+      "min": 0,
+      "max": 10
+    },
+    {
+      "name": "semilla",
+      "type": "int",
+      "default": 42,
+      "min": 0,
+      "max": 4294967295
+    }
+  ]
+}

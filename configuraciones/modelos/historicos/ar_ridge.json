@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "ar_ridge",
+  "name": "Autorregresión Ridge",
+  "adapter_id": "ar_ridge",
+  "parameters": [
+    {
+      "name": "rezagos",
+      "type": "int",
+      "default": 1,
+      "min": 1,
+      "max": 24
+    },
+    {
+      "name": "alpha",
+      "type": "float",
+      "default": 0.1,
+      "min": 0,
+      "max": 10
+    }
+  ]
+}

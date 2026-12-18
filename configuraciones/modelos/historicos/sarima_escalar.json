@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "id": "sarima_escalar",
+  "name": "SARIMA",
+  "adapter_id": "sarima_escalar",
+  "parameters": [
+    {
+      "name": "p",
+      "type": "int",
+      "default": 1,
+      "min": 0,
+      "max": 5
+    },
+    {
+      "name": "d",
+      "type": "int",
+      "default": 1,
+      "min": 0,
+      "max": 2
+    },
+    {
+      "name": "q",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 5
+    },
+    {
+      "name": "P",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 2
+    },
+    {
+      "name": "D",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 1
+    },
+    {
+      "name": "Q",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 2
+    },
+    {
+      "name": "m",
+      "type": "int",
+      "default": 12,
+      "min": 0,
+      "max": 365
+    },
+    {
+      "name": "iteraciones",
+      "type": "int",
+      "default": 100,
+      "min": 10,
+      "max": 300
+    }
+  ]
+}

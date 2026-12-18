@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "deepar_rezagos_cortos",
+  "name": "DeepAR con rezagos cortos",
+  "adapter_id": "deepar_gluonts",
+  "parameters": [
+    {
+      "name": "neuronas",
+      "type": "int",
+      "default": 16,
+      "min": 1,
+      "max": 256
+    },
+    {
+      "name": "epocas",
+      "type": "int",
+      "default": 30,
+      "min": 1,
+      "max": 50
+    },
+    {
+      "name": "semilla",
+      "type": "int",
+      "default": 42,
+      "min": 0,
+      "max": 4294967295
+    },
+    {
+      "name": "rezagos_maximos",
+      "type": "int",
+      "default": 7,
+      "min": 1,
+      "max": 24
+    },
+    {
+      "name": "contexto_h",
+      "type": "int",
+      "default": 1,
+      "min": 1,
+      "max": 2
+    }
+  ]
+}

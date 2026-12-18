@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "naive_estacional",
+  "name": "Naive estacional",
+  "adapter_id": "naive_estacional",
+  "parameters": [
+    {"name": "periodo", "type": "int", "default": 12, "min": 2}
+  ]
+}

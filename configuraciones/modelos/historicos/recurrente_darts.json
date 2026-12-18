@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "id": "recurrente_darts",
+  "name": "RNN / LSTM (experimental)",
+  "adapter_id": "recurrente_darts",
+  "parameters": [
+    {
+      "name": "celda",
+      "type": "enum",
+      "default": "RNN",
+      "options": [
+        "RNN",
+        "LSTM"
+      ]
+    },
+    {
+      "name": "unidades",
+      "type": "int",
+      "default": 16,
+      "min": 1,
+      "max": 64
+    },
+    {
+      "name": "capas",
+      "type": "int",
+      "default": 1,
+      "min": 1,
+      "max": 2
+    },
+    {
+      "name": "entrada",
+      "type": "int",
+      "default": 12,
+      "min": 1,
+      "max": 120
+    },
+    {
+      "name": "longitud_entrenamiento",
+      "type": "int",
+      "default": 16,
+      "min": 2,
+      "max": 180
+    },
+    {
+      "name": "epocas",
+      "type": "int",
+      "default": 15,
+      "min": 1,
+      "max": 150
+    },
+    {
+      "name": "lote",
+      "type": "int",
+      "default": 16,
+      "min": 1,
+      "max": 64
+    },
+    {
+      "name": "tasa",
+      "type": "float",
+      "default": 0.001,
+      "min": 0.0001,
+      "max": 0.01
+    },
+    {
+      "name": "semilla",
+      "type": "int",
+      "default": 42,
+      "min": 0,
+      "max": 4294967295
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "mlp_epoca_temporal",
+  "name": "MLP con validación cronológica de épocas",
+  "adapter_id": "mlp_temporal",
+  "parameters": [
+    {"name": "grupo", "type": "enum", "default": "F0", "options": ["F0", "F1", "F2", "F3"]},
+    {"name": "frecuencia", "type": "enum", "default": "mensual", "options": ["mensual", "diaria"]},
+    {"name": "diferencia", "type": "bool", "default": false},
+    {"name": "unidades", "type": "int", "default": 16, "min": 1, "max": 64},
+    {"name": "epocas", "type": "int", "default": 90, "min": 3, "max": 300},
+    {"name": "lote", "type": "int", "default": 16, "min": 1, "max": 64},
+    {"name": "tasa", "type": "float", "default": 0.001, "min": 0.0001, "max": 0.01},
+    {"name": "alpha", "type": "float", "default": 0.001, "min": 0.0001, "max": 10},
+    {"name": "semilla", "type": "int", "default": 42, "min": 0, "max": 4294967295},
+    {"name": "epoca_cronologica", "type": "bool", "default": true}
+  ]
+}

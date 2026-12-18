@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "suavizamiento_darts",
+  "name": "Suavizamiento exponencial (Darts)",
+  "adapter_id": "suavizamiento_darts",
+  "parameters": [
+    {
+      "name": "tendencia",
+      "type": "bool",
+      "default": false
+    }
+  ]
+}
