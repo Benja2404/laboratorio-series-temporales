@@ -1,6 +1,7 @@
 """Métricas de pronóstico sobre observaciones y fechas coincidentes."""
 
 from dataclasses import dataclass
+from fractions import Fraction
 from math import isfinite, sqrt
 
 import numpy as np
@@ -9,6 +10,10 @@ from pandas.api.types import is_integer_dtype
 
 from laboratorio.fuentes.preparacion import validar_indice_temporal, validar_objetivo_numerico
 
+POLITICA_ACIERTO = "relativo-decimal-v2"
+POLITICA_ACIERTO_HISTORICA = "relativo-binario-v1"
+TOLERANCIA_PREDETERMINADA_PCT = 10.0
+TOLERANCIA_HISTORICA_PCT = 1.0
 
 @dataclass(frozen=True, slots=True)
 class MetricasPronostico:
@@ -60,7 +65,10 @@ def _errores_absolutos(observado: pd.Series, pronostico: pd.Series) -> np.ndarra
 
 def calcular_metricas(observado: pd.Series, pronostico: pd.Series) -> MetricasPronostico:
     """Calcula MAE y RMSE en escala original, después de comprobar la alineación exacta."""
-    errores = _errores_absolutos(observado, pronostico)
+    return resumir_errores_absolutos(_errores_absolutos(observado, pronostico))
+
+
+def resumir_errores_absolutos(errores: np.ndarray) -> MetricasPronostico:
     mayor = float(errores.max())
     if mayor == 0:
         return MetricasPronostico(0.0, 0.0)
@@ -92,7 +100,12 @@ def calcular_aciertos(observado: pd.Series, pronostico: pd.Series, tolerancia_pc
         np.divide(errores, magnitud, out=relativos, where=~son_cero)
         porcentuales = relativos * 100
     porcentuales[son_cero] = np.nan
-    dentro = np.where(son_cero, errores == 0, relativos <= tolerancia / 100)
+    margen = Fraction(str(tolerancia)) / 100
+    # Convertir cada dato por separado conserva su representación decimal y los enteros exactos.
+    dentro = []
+    for valor_real, valor_predicho in zip(observado.array, pronostico.array, strict=True):
+        real, predicho = Fraction(str(valor_real)), Fraction(str(valor_predicho))
+        dentro.append(abs(real - predicho) <= margen * abs(real))
     return AciertosPronostico(
         pd.Series(errores, index=observado.index),
         pd.Series(porcentuales, index=observado.index),

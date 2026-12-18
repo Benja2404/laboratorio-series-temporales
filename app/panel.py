@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC
 from hashlib import sha256
 from importlib.util import find_spec
@@ -12,38 +13,41 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import pandas as pd
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
+from diagnostico_temporal_ui import configurar_busqueda_p5, mostrar_diagnostico
 
+from evaluacion_temporal_ui import mostrar_historial_temporal
 from laboratorio.evaluacion.configuracion import (
     ConfiguracionExperimento, ConfiguracionOptuna, FuenteExperimento, ModeloConfigurado,
 )
-from laboratorio.evaluacion.exportacion import exportar_metricas_csv, exportar_pronosticos_csv
-from laboratorio.evaluacion.metricas import calcular_aciertos
+from laboratorio.evaluacion.exportacion import exportar_metricas_csv, exportar_pronosticos_csv, unidad_objetivo
+from laboratorio.evaluacion.metricas import POLITICA_ACIERTO, calcular_aciertos
 from laboratorio.evaluacion.motor import ResultadoExperimento, ResultadoModelo, ejecutar_experimento
 from laboratorio.evaluacion.optimizacion import limite_rezagos_optuna, ventanas_optuna
 from laboratorio.evaluacion.registro import (
     EjecucionRegistrada, ErrorRegistro, ResumenEjecucion, RUTA_EJECUCIONES, cargar_ejecucion,
     cargar_resultado_acierto, guardar_ejecucion, guardar_resultado_acierto, listar_ejecuciones, repetir_ejecucion,
 )
+from laboratorio.evaluacion.registro_temporal import RUTA_BACKTESTS
 from laboratorio.evaluacion.seguimiento_mlflow import ErrorSeguimiento, RUTA_MLFLOW, enlace_publicacion, publicar_ejecucion
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, calendario_btcusdt_t01, leer_btcusdt_t01
 from laboratorio.fuentes.inferencia import (
-    FORMATOS_FECHA, NOMBRES_FECHA, NOMBRES_OBJETIVO, columna_numerica, formatos_fecha_probables,
-    primera_hoja_de_serie, simbolos_decimales, tiene_encabezado, unidad_epoch_probable,
+    FORMATOS_FECHA, NOMBRES_FECHA, NOMBRES_OBJETIVO, columna_numerica, contiene_serie_temporal,
+    formatos_fecha_probables, primera_hoja_de_serie, simbolos_decimales, tiene_encabezado, unidad_epoch_probable,
 )
 from laboratorio.fuentes.lectura import (
     ErrorLectura, LecturaTabla, OpcionesLectura, detectar_codificacion, detectar_separador, leer_tabla,
     muestrear_delimitado, muestrear_hojas_excel,
 )
-from laboratorio.fuentes.preparacion import ParticionTemporal, particionar_serie
+from laboratorio.fuentes.preparacion import ParticionTemporal, frecuencia_inferida, particionar_serie
 from laboratorio.fuentes.validacion import UnidadFecha, ValidacionSerie, validar_serie
 from laboratorio.modelos.catalogo import ModeloCatalogado, cargar_catalogo
 from laboratorio.modelos.contrato import ValorParametro
 from laboratorio.modelos.darts import describir_modelo_darts, listar_modelos_darts
-from laboratorio.modelos.deepar import DeepAR, ventanas_de_validacion_deepar
+from laboratorio.modelos.deepar import DeepAR, validar_historial_deepar
 from laboratorio.modelos.importacion import (
     FORMATOS_IMPORTACION, describir_modelo_tabular, guardar_variante, importar_modelo, preparar_configuracion,
 )
-from laboratorio.modelos.kronos import KronosMini, columnas_kronos
+from laboratorio.modelos.kronos import CAMPOS_PRECIO, KronosMini, validar_asignacion_kronos
 from laboratorio.modelos.manifiesto import ManifiestoModelo, ParametroModelo, leer_json_manifiesto
 from laboratorio.modelos.paquetes import describir_paquete, instalar_paquete
 from laboratorio.modelos.referencia import AutorregresionLineal, validar_historial_autorregresivo
@@ -57,10 +61,12 @@ CLAVE_HISTORIAL = "ejecucion_historial"
 CLAVE_RESULTADOS = "ejecucion_resultados"
 CLAVE_VISTA_LABORATORIO = "vista_laboratorio"
 CLAVE_REPETICION = "repeticion_reciente"
-TOLERANCIA_INICIAL_PCT = 1.0
 ETIQUETA_ARCHIVO = "Archivo local"
 ETIQUETA_BTCUSDT = "BTCUSDT · T01"
 SEPARADORES = {"Coma": ",", "Punto y coma": ";", "Tabulador": "\t", "Barra vertical": "|"}
+ETIQUETAS_KRONOS = {
+    "open": "Apertura", "high": "Máximo", "low": "Mínimo", "close": "Cierre", "volume": "Volumen", "amount": "Monto",
+}
 UNIDADES_FECHA: dict[str, UnidadFecha] = {
     "Segundos": "s", "Milisegundos": "ms", "Microsegundos": "us", "Nanosegundos": "ns",
 }
@@ -118,7 +124,9 @@ def seleccionar_formato(contenido: bytes, formato: str, clave: str) -> OpcionesL
     encabezado = st.selectbox("Encabezado", ("Automático", "Con encabezado", "Sin encabezado"), key=f"encabezado-{clave}")
     if formato != "xlsx":
         if opcion == "Automático":
-            separador = detectar_separador(contenido, SEPARADORES.values(), codificacion=codificacion)
+            separador = detectar_separador(
+                contenido, SEPARADORES.values(), codificacion=codificacion, criterio_empate=contiene_serie_temporal,
+            )
             etiqueta = next(nombre for nombre, valor in SEPARADORES.items() if valor == separador)
             st.caption(f"Separador detectado: {etiqueta}.")
         else:
@@ -252,7 +260,7 @@ def ajustar_parametro(parametro: ParametroModelo, clave: str) -> ValorParametro:
                            value=valor, step=paso, key=clave, help=ayuda)
 
 
-def seleccionar_modelos() -> list[ModeloCatalogado]:
+def seleccionar_modelos(motivo_kronos: str | None) -> list[ModeloCatalogado]:
     st.button("Actualizar catálogo", key="actualizar_catalogo")
     try:
         catalogo = cargar_catalogo(RUTA_CATALOGO)
@@ -266,6 +274,8 @@ def seleccionar_modelos() -> list[ModeloCatalogado]:
     for modelo in catalogo.modelos:
         if modelo.adaptador is None:
             st.caption(f"{modelo.manifiesto.nombre} · {modelo.motivo}")
+        elif modelo.adaptador is KronosMini and motivo_kronos is not None:
+            st.caption(f"{modelo.manifiesto.nombre} · {motivo_kronos}")
         else:
             disponibles[modelo.manifiesto.id] = modelo
     if not disponibles:
@@ -283,6 +293,38 @@ def seleccionar_modelos() -> list[ModeloCatalogado]:
         format_func=lambda id_modelo: disponibles[id_modelo].manifiesto.nombre,
     )
     return [disponibles[modelo] for modelo in seleccion]
+
+
+def seleccionar_columnas_kronos(columnas: list[str], objetivo: str, clave: str) -> tuple[tuple[str, str], ...]:
+    sugeridas = {}
+    for campo, etiqueta in ETIQUETAS_KRONOS.items():
+        nombres = (campo, etiqueta.casefold())
+        coincidencias = [columna for columna in columnas if columna.strip().casefold() in nombres]
+        sugeridas[campo] = coincidencias[0] if len(coincidencias) == 1 else None
+
+    precios_sugeridos = [sugeridas[campo] for campo in CAMPOS_PRECIO]
+    debe_configurar = None in precios_sugeridos or objetivo not in precios_sugeridos
+    asignacion = {}
+    with st.expander("Columnas de Kronos-mini", expanded=debe_configurar):
+        st.caption("Asigna las columnas de las velas. La variable objetivo debe corresponder a uno de los cuatro precios.")
+        for campo, etiqueta in ETIQUETAS_KRONOS.items():
+            opcional = campo not in CAMPOS_PRECIO
+            opciones = [None, *columnas] if opcional else columnas
+            sugerida = sugeridas[campo]
+            columna = st.selectbox(
+                f"{etiqueta} (opcional)" if opcional else etiqueta, opciones,
+                index=opciones.index(sugerida) if sugerida in opciones else None,
+                format_func=lambda valor: "Sin asignar" if valor is None else valor,
+                key=f"kronos-{campo}-{clave}", placeholder="Elige una columna",
+            )
+            if columna is not None:
+                asignacion[campo] = columna
+    try:
+        validar_asignacion_kronos(asignacion, columnas, objetivo)
+    except ValueError as error:
+        st.info(str(error))
+        return ()
+    return tuple(asignacion.items())
 
 
 def mostrar_alta_modelo() -> None:
@@ -475,15 +517,19 @@ def configurar_optuna(filas: int, horizonte: int, clave: str) -> ConfiguracionOp
         st.number_input("Número de ensayos", min_value=1, value=12, key=f"ensayos-optuna-{clave}")
         if estrategia == "tpe" else None
     )
+    limite_segundos = st.number_input("Límite de Optuna en segundos (opcional)", min_value=1, value=None,
+                                     key=f"tiempo-optuna-{clave}")
     st.caption(f"{maximo if ensayos is None else ensayos} ensayos · MAE en "
                f"{ventanas_optuna(filas, horizonte)} ventanas anteriores al corte.")
-    return ConfiguracionOptuna(estrategia, maximo, ensayos)
+    return ConfiguracionOptuna(estrategia, maximo, ensayos, timeout_segundos=limite_segundos)
 
 
 def parametrizar_modelos(
     modelos: list[ModeloCatalogado], filas_entrenamiento: int, horizonte: int,
-) -> tuple[ModeloConfigurado, ...]:
+    columnas_vela: tuple[tuple[str, str], ...],
+) -> tuple[tuple[ModeloConfigurado, ...], tuple[tuple[str, str], ...]]:
     configurados = []
+    exclusiones = []
     for modelo in modelos:
         manifiesto = modelo.manifiesto
         st.markdown(f"**{manifiesto.nombre}**")
@@ -494,10 +540,6 @@ def parametrizar_modelos(
         try:
             optuna = configurar_optuna(filas_entrenamiento, horizonte, clave) if modelo.adaptador is AutorregresionLineal else None
             if automatico:
-                ventanas = ventanas_de_validacion_deepar(filas_entrenamiento, horizonte)
-                if not ventanas:
-                    minimo = max(3, horizonte + 1) + horizonte
-                    raise ValueError(f"El ajuste automático necesita al menos {minimo} observaciones de entrenamiento.")
                 st.caption("Elige épocas y rezagos por MAE en ventanas anteriores al corte.")
                 valores = {}
             elif optuna is not None:
@@ -508,13 +550,23 @@ def parametrizar_modelos(
                     for parametro in manifiesto.parametros
                 }
             valores = manifiesto.validar_parametros(valores)
+        except ValueError as error:
+            st.warning(str(error))
+            continue
+        try:
+            if modelo.adaptador is DeepAR:
+                validar_historial_deepar(filas_entrenamiento, horizonte, automatico=automatico)
             if modelo.adaptador is AutorregresionLineal:
                 validar_historial_autorregresivo(filas_entrenamiento, valores)
         except ValueError as error:
             st.warning(str(error))
-        else:
-            configurados.append(ModeloConfigurado(manifiesto, tuple(valores.items()), ajuste_automatico=automatico, optuna=optuna))
-    return tuple(configurados)
+            exclusiones.append((manifiesto.id, str(error)))
+        configurados.append(ModeloConfigurado(
+            manifiesto, tuple(valores.items()), ajuste_automatico=automatico, optuna=optuna,
+            columnas_asignadas=columnas_vela if modelo.adaptador is KronosMini else (),
+            busqueda_temporal=configurar_busqueda_p5(manifiesto, clave),
+        ))
+    return tuple(configurados), tuple(exclusiones)
 
 
 def fecha_visible(fecha: pd.Timestamp) -> str:
@@ -565,6 +617,9 @@ def mostrar_calidad(lectura: LecturaTabla, validacion: ValidacionSerie | None) -
                 st.success("Fechas válidas y únicas. Objetivo numérico y finito.")
                 if validacion.reordenada:
                     st.info("Las observaciones se ordenaron cronológicamente.")
+                if validacion.filas_omitidas:
+                    st.info(f"Se usan {len(validacion.tabla)} observaciones consecutivas del tramo más reciente. "
+                            f"Quedan fuera {validacion.filas_omitidas} filas del archivo original.")
 
             if validacion.calendario_verificado and not validacion.incidencias:
                 st.caption("Calendario diario UTC de T01 verificado.")
@@ -601,28 +656,21 @@ def invalidar_experimento() -> None:
     st.session_state.pop(CLAVE_EJECUCION, None)
 
 
-def confirmar_configuracion(configuracion: ConfiguracionExperimento | None) -> None:
-    anterior = st.session_state.get(CLAVE_CONFIRMACION)
-    cambio = anterior is not None and anterior != configuracion
-    if cambio:
+def preparar_experimento(configuracion: ConfiguracionExperimento | None, lectura: LecturaTabla) -> None:
+    if st.session_state.get(CLAVE_CONFIRMACION) != configuracion:
         invalidar_experimento()
-    with st.form("confirmacion_experimento", border=False):
-        confirmar = st.form_submit_button(
-            "Preparar experimento", type="primary", disabled=configuracion is None, key="preparar",
-        )
+    confirmar = st.button("Preparar experimento", type="primary", disabled=configuracion is None, key="preparar")
     if confirmar and configuracion is not None:
-        st.session_state[CLAVE_CONFIRMACION] = configuracion
-    if CLAVE_CONFIRMACION in st.session_state:
-        st.success("Experimento preparado para esta sesión.")
-    elif cambio:
-        st.info("La configuración cambió. Confirma la selección para preparar el experimento de nuevo.")
+        ejecutar_comparacion(configuracion, lectura)
+    if CLAVE_RESULTADO in st.session_state:
+        st.button(
+            "Ver resultados de la comparación", key="resultados-experimento",
+            on_click=abrir_ejecucion_en, args=("Resultados", CLAVE_RESULTADOS, st.session_state.get(CLAVE_EJECUCION)),
+        )
 
 
-def solicitar_comparacion(configuracion: ConfiguracionExperimento, lectura: LecturaTabla) -> None:
-    if not st.button("Ejecutar comparación", key="ejecutar_comparacion"):
-        return
-    st.session_state.pop(CLAVE_RESULTADO, None)
-    st.session_state.pop(CLAVE_EJECUCION, None)
+def ejecutar_comparacion(configuracion: ConfiguracionExperimento, lectura: LecturaTabla) -> None:
+    invalidar_experimento()
     try:
         with st.spinner("Ejecutando la comparación…"):
             catalogo = cargar_catalogo(RUTA_CATALOGO)
@@ -634,6 +682,7 @@ def solicitar_comparacion(configuracion: ConfiguracionExperimento, lectura: Lect
         st.error(str(error))
         return
 
+    st.session_state[CLAVE_CONFIRMACION] = configuracion
     st.session_state[CLAVE_RESULTADO] = resultado
     try:
         ejecucion = guardar_ejecucion(resultado, RAIZ / RUTA_EJECUCIONES, raiz_proyecto=RAIZ)
@@ -645,8 +694,14 @@ def solicitar_comparacion(configuracion: ConfiguracionExperimento, lectura: Lect
 
 def mostrar_comparacion(
     resultado: ResultadoExperimento, *, run_id: str | None = None, graficos: bool = False,
+    tolerancia_pct: float | None = None,
 ) -> None:
-    estados = {"success": "Evaluado", "failed": "Fallido", "skipped": "Omitido"}
+    estados = {"success": "Evaluado", "failed": "Fallido", "skipped": "No compatible o no disponible"}
+    config = resultado.configuracion
+    unidad = unidad_objetivo(config) or "unidad original sin declarar"
+    frecuencia = config.frecuencia
+    if frecuencia is None and len(resultado.observado) >= 3:
+        frecuencia = frecuencia_inferida(resultado.observado.index)
     nombres = Counter(modelo.modelo.manifiesto.nombre for modelo in resultado.modelos)
     filas = []
     with st.container(border=True):
@@ -657,35 +712,63 @@ def mostrar_comparacion(
             if graficos and nombres[nombre] > 1:
                 nombre = f"{nombre} ({manifiesto.id})"
             metricas = modelo.metricas
-            filas.append({
+            fila = {
                 "Modelo": nombre,
                 "Estado": estados[modelo.estado],
                 "MAE": metricas.mae if metricas else None,
                 "RMSE": metricas.rmse if metricas else None,
-                "Ajuste (s)": modelo.tiempos.ajuste_segundos,
-                "Inferencia (s)": modelo.tiempos.inferencia_segundos,
-            })
+            }
+            if tolerancia_pct is not None:
+                conteo = None
+                if modelo.pronostico is not None:
+                    aciertos = calcular_aciertos(resultado.observado, modelo.pronostico, tolerancia_pct)
+                    porcentaje = f"{aciertos.porcentaje:.1f}".replace(".", ",")
+                    conteo = f"{aciertos.aciertos} de {aciertos.total} ({porcentaje} %)"
+                fila[f"Dentro del margen relativo del {tolerancia_pct:g} %"] = conteo
+            fila["Ajuste (s)"] = modelo.tiempos.ajuste_segundos
+            fila["Inferencia (s)"] = modelo.tiempos.inferencia_segundos
+            if any(m.tiempos.carga_pesos_segundos is not None for m in resultado.modelos):
+                fila["Carga incluida (s)"] = modelo.tiempos.carga_pesos_segundos
+            filas.append(fila)
             if modelo.motivo:
                 st.warning(f"{nombre} · {modelo.motivo}")
+            for aviso in modelo.diagnostico.get("avisos", ()):
+                st.warning(f"{nombre} · {aviso}")
         st.dataframe(filas, hide_index=True, width="stretch")
+        if tolerancia_pct is not None:
+            st.caption("El margen común se calcula sobre la magnitud de cada observado. "
+                       "Si el observado es cero, solo cuenta un pronóstico igual a cero.")
+            if resultado.politica_acierto != POLITICA_ACIERTO:
+                st.caption("Conteos comunes recalculados con la política decimal. "
+                           "El detalle conserva los conteos históricos que se hayan guardado.")
+        st.caption(f"{config.columna_objetivo} · MAE y RMSE en {unidad} · {frecuencia or 'frecuencia indeterminada'} · "
+                   f"Corte {fecha_visible(config.corte_utc)} UTC · H = {config.horizonte}")
         for modelo in resultado.modelos:
             mostrar_ajuste_validado(modelo)
         st.caption(f"{len(resultado.observado)} observaciones de prueba · {resultado.dispositivo} · "
                    f"Preparación de datos: {resultado.preparacion_datos_segundos:.4f} s")
         if run_id:
             st.caption(f"Ejecución guardada · {run_id}")
-            if not graficos:
-                st.button(
-                    "Ver resultados por modelo", key=f"resultados-experimento-{run_id}",
-                    on_click=abrir_ejecucion_en, args=("Resultados", CLAVE_RESULTADOS, run_id),
-                )
         if graficos:
             mostrar_graficos_comparacion(pd.DataFrame(filas))
 
 
 def mostrar_ajuste_validado(modelo: ResultadoModelo) -> None:
+    seleccion = modelo.diagnostico.get("seleccion_temporal")
+    if seleccion:
+        with st.expander(f"Selección temporal · {modelo.modelo.manifiesto.nombre}"):
+            st.caption(f"{len(seleccion['ensayos'])} de {seleccion['previstos']} ensayos · "
+                       f"{seleccion['pliegues']} pliegues · {seleccion['segundos']:.2f} s.")
+            if seleccion["interrumpido"]:
+                st.warning("El estudio terminó antes de completar el presupuesto de ensayos.")
+            st.dataframe(seleccion["ensayos"], hide_index=True, width="stretch")
+            if modelo.ajuste_validado:
+                st.write(dict(modelo.ajuste_validado.parametros))
+        return
     ajuste = modelo.ajuste_validado
     if ajuste is None:
+        if modelo.ensayos_fallidos:
+            mostrar_ensayos_optuna(modelo, modelo.ensayos_fallidos, [])
         return
     parametros = dict(ajuste.parametros)
     nombre = modelo.modelo.manifiesto.nombre
@@ -697,12 +780,7 @@ def mostrar_ajuste_validado(modelo: ResultadoModelo) -> None:
             f"{fecha_visible(pd.Timestamp(inicio))} a {fecha_visible(pd.Timestamp(fin))}"
             for inicio, fin in ajuste.ventanas_utc
         ]
-        with st.expander(f"Ensayos de Optuna · {nombre}"):
-            st.dataframe([
-                {"Ensayo": ensayo.numero, "Rezagos": ensayo.rezagos, "MAE medio": ensayo.mae,
-                 **dict(zip(columnas, ensayo.mae_por_ventana, strict=True))}
-                for ensayo in ajuste.ensayos_optuna
-            ], hide_index=True, width="stretch")
+        mostrar_ensayos_optuna(modelo, ajuste.ensayos_optuna, columnas)
         return
     maximo = parametros["rezagos_maximos"]
     rezagos = f"Rezagos 1–{maximo}" if maximo is not None else "Rezagos de GluonTS"
@@ -710,6 +788,22 @@ def mostrar_ajuste_validado(modelo: ResultadoModelo) -> None:
         f"{nombre} · Ajuste automático · {parametros['epocas']} épocas · {rezagos} · "
         f"MAE de validación {ajuste.mae_validacion:,.2f} en {len(ajuste.ventanas_utc)} ventanas"
     )
+
+
+def mostrar_ensayos_optuna(modelo: ResultadoModelo, ensayos, columnas: list[str]) -> None:
+    configuracion = modelo.modelo.optuna
+    distintos = len({ensayo.rezagos for ensayo in ensayos})
+    previstos = configuracion.ensayos or configuracion.max_rezagos
+    with st.expander(f"Ensayos de Optuna · {modelo.modelo.manifiesto.nombre}"):
+        st.caption(f"{len(ensayos)} de {previstos} ensayos · {distintos} únicos · {len(ensayos) - distintos} repetidos")
+        if configuracion.timeout_segundos is not None:
+            st.caption(f"Presupuesto de {configuracion.timeout_segundos} s, comprobado entre ensayos.")
+        st.dataframe([
+            {"Ensayo": ensayo.numero, "Estado": "Completo" if ensayo.estado == "complete" else "Fallido",
+             "Rezagos": ensayo.rezagos, "MAE medio": ensayo.mae, "Motivo": ensayo.motivo,
+             **dict(zip(columnas, ensayo.mae_por_ventana))}
+            for ensayo in ensayos
+        ], hide_index=True, width="stretch")
 
 
 def mostrar_graficos_comparacion(tabla: pd.DataFrame) -> None:
@@ -756,22 +850,35 @@ def configurar_serie(fuente: FuenteExperimento, lectura: LecturaTabla, resultado
             st.warning("Elige una hoja con una columna de fecha y otra de objetivo.")
         with resultados:
             mostrar_calidad(lectura, None)
-        confirmar_configuracion(None)
+        preparar_experimento(None, lectura)
         return
 
     with st.container(border=True):
         st.subheader("Variables")
         seleccion = seleccionar_variables(lectura.tabla, clave, btcusdt)
+        unidad_obj = "" if btcusdt else st.text_input(
+            "Unidad del objetivo (opcional)", key=f"unidad-objetivo-{clave}", placeholder="puntos porcentuales, USD…",
+        ).strip()
     if seleccion is None:
-        confirmar_configuracion(None)
+        preparar_experimento(None, lectura)
         with resultados:
             mostrar_calidad(lectura, None)
         return
 
     fecha, objetivo, formato_fecha, unidad = seleccion
     calendario = calendario_btcusdt_t01() if btcusdt else None
-    validacion = validar_serie(lectura.tabla, columna_fecha=fecha, columna_objetivo=objetivo,
-                             formato_fecha=formato_fecha, unidad_fecha=unidad, calendario=calendario)
+    opciones = dict(columna_fecha=fecha, columna_objetivo=objetivo, formato_fecha=formato_fecha,
+                    unidad_fecha=unidad, calendario=calendario)
+    validacion = validar_serie(lectura.tabla, **opciones)
+    usar_tramo_regular = False
+    if calendario is None and tuple(i.codigo for i in validacion.incidencias) == ("objetivo_invalido",):
+        usar_tramo_regular = st.toggle(
+            "Usar tramo regular más reciente", key=f"tramo-regular-{clave_de(clave, seleccion)}",
+            help="Usa las últimas observaciones consecutivas con un objetivo numérico. Cada valor de prueba "
+                 "proviene del archivo original.",
+        )
+        if usar_tramo_regular:
+            validacion = validar_serie(lectura.tabla, **opciones, usar_tramo_regular=True)
     tabla = validacion.tabla
     particion = None
     configuracion = None
@@ -781,16 +888,21 @@ def configurar_serie(fuente: FuenteExperimento, lectura: LecturaTabla, resultado
         st.warning("Se necesitan al menos dos observaciones para separar entrenamiento y prueba.")
     else:
         particion, configuracion = configurar_experimento(fuente, lectura, tabla, fecha, objetivo, formato_fecha, unidad, clave)
+        if configuracion is not None:
+            frecuencia = frecuencia_inferida(pd.DatetimeIndex(tabla[fecha]))
+            configuracion = replace(configuracion, unidad_objetivo=unidad_obj, frecuencia=frecuencia,
+                                    usar_tramo_regular=usar_tramo_regular)
 
-    confirmar_configuracion(configuracion)
-    if configuracion is not None and st.session_state.get(CLAVE_CONFIRMACION) == configuracion:
-        solicitar_comparacion(configuracion, lectura)
+    preparar_experimento(configuracion, lectura)
     with resultados:
         if tabla is not None:
             mostrar_serie(tabla, fecha, objetivo, particion)
         if resultado := st.session_state.get(CLAVE_RESULTADO):
-            mostrar_comparacion(resultado, run_id=st.session_state.get(CLAVE_EJECUCION))
+            mostrar_comparacion(resultado, run_id=st.session_state.get(CLAVE_EJECUCION),
+                                tolerancia_pct=resultado.tolerancia_inicial_pct)
         mostrar_calidad(lectura, validacion)
+        if particion is not None and configuracion is not None:
+            mostrar_diagnostico(particion, configuracion, clave)
 
 
 def configurar_experimento(
@@ -803,7 +915,8 @@ def configurar_experimento(
     unidad: UnidadFecha | None,
     clave: str,
 ) -> tuple[ParticionTemporal | None, ConfiguracionExperimento | None]:
-    clave = clave_de(clave, fecha, objetivo, formato_fecha, unidad)
+    clave_columnas = clave_de(clave, fecha, formato_fecha, unidad)
+    clave = clave_de(clave_columnas, objetivo)
     with st.container(border=True):
         st.subheader("Ventana de evaluación")
         maximo = len(tabla) - 1
@@ -815,17 +928,21 @@ def configurar_experimento(
 
     with st.container(border=True):
         st.subheader("Modelos")
-        modelos = seleccionar_modelos()
-        contexto = ()
+        muestra_historial = tabla.loc[tabla[fecha] <= corte].head(30)
+        columnas_numericas = [
+            columna for columna in tabla.columns.drop(fecha) if columna_numerica(muestra_historial[columna])
+        ]
+        motivo_kronos = None
+        if len(columnas_numericas) < len(CAMPOS_PRECIO):
+            motivo_kronos = "Requiere cuatro columnas numéricas de una vela (apertura, máximo, mínimo y cierre)."
+        modelos = seleccionar_modelos(motivo_kronos)
+        columnas_vela = ()
         usa_kronos = any(modelo.adaptador is KronosMini for modelo in modelos)
         if usa_kronos:
-            try:
-                columnas = columnas_kronos(tabla.columns.drop(fecha), objetivo)
-            except ValueError as error:
-                st.warning(str(error))
-            else:
-                contexto = tuple(columna for columna in columnas if columna != objetivo)
-                st.caption("Velas históricas de Kronos-mini · " + ", ".join(columnas))
+            columnas_vela = seleccionar_columnas_kronos(
+                columnas_numericas, objetivo, clave_de(clave_columnas, columnas_numericas),
+            )
+        contexto = tuple(columna for _, columna in columnas_vela if columna != objetivo)
         if any(modelo.adaptador is not KronosMini and modelo.capacidades and modelo.capacidades.exogenous for modelo in modelos):
             extras = st.multiselect("Variables de entrada históricas", tabla.columns.drop([fecha, objetivo]),
                                     key=f"contexto-{clave}")
@@ -839,7 +956,9 @@ def configurar_experimento(
         except ValueError as error:
             st.warning(str(error))
             return None, None
-        configurados = parametrizar_modelos(modelos, len(particion.entrenamiento), horizonte)
+        if usa_kronos and not columnas_vela:
+            return particion, None
+        configurados, exclusiones = parametrizar_modelos(modelos, len(particion.entrenamiento), horizonte, columnas_vela)
         if not modelos:
             st.info("Selecciona al menos un modelo para preparar el experimento.")
         if not modelos or len(configurados) != len(modelos):
@@ -849,7 +968,7 @@ def configurar_experimento(
         fuente=fuente, nombre=lectura.nombre, sha256=lectura.sha256, formato=lectura.formato,
         opciones_lectura=lectura.opciones, columna_fecha=fecha, formato_fecha=formato_fecha, unidad_fecha=unidad,
         columna_objetivo=objetivo, columnas_contexto=contexto, corte_utc=particion.corte, horizonte=horizonte,
-        modelos=configurados,
+        modelos=configurados, exclusiones=exclusiones,
     )
 
 
@@ -871,7 +990,7 @@ def mostrar_experimento() -> None:
             st.info("Selecciona una fuente y las columnas de fecha y objetivo para ver la serie.")
 
 
-def abrir_ejecucion_en(vista: str, clave: str, run_id: str) -> None:
+def abrir_ejecucion_en(vista: str, clave: str, run_id: str | None) -> None:
     st.session_state[CLAVE_VISTA_LABORATORIO] = vista
     st.session_state[clave] = run_id
 
@@ -889,8 +1008,7 @@ def etiqueta_ejecucion(resumen: ResumenEjecucion, *, id_completo: bool = False) 
     return f"{fecha} · {estados[resumen.estado]} · {identificador}"
 
 
-def mostrar_pronosticos(ejecucion: EjecucionRegistrada) -> None:
-    resultado = ejecucion.resultado
+def mostrar_pronosticos(resultado: ResultadoExperimento) -> None:
     modelos = [modelo for modelo in resultado.modelos if modelo.pronostico is not None]
     nombres = Counter(["Observado", *(modelo.modelo.manifiesto.nombre for modelo in modelos)])
     series = {"Observado": resultado.observado}
@@ -942,12 +1060,18 @@ def mostrar_grafico_pronosticos(tabla: pd.DataFrame, configuracion: Configuracio
 
 
 def mostrar_configuracion_guardada(configuracion: ConfiguracionExperimento) -> None:
+    if configuracion.usar_tramo_regular:
+        st.caption("Datos utilizados · tramo regular más reciente del archivo original")
     filas = [
         {"Modelo": modelo.manifiesto.nombre, "Parámetro": "Rezagos" if nombre == "rezagos" else nombre, "Valor": str(valor)}
         for modelo in configuracion.modelos for nombre, valor in modelo.parametros
         if modelo.optuna is None and not (modelo.ajuste_automatico and nombre == "epocas")
     ]
     for modelo in configuracion.modelos:
+        filas.extend(
+            {"Modelo": modelo.manifiesto.nombre, "Parámetro": ETIQUETAS_KRONOS.get(campo, campo), "Valor": columna}
+            for campo, columna in modelo.columnas_asignadas
+        )
         if modelo.optuna is not None:
             configurado = modelo.optuna
             parametros = {"Estrategia Optuna": configurado.estrategia, "Máximo de rezagos": configurado.max_rezagos,
@@ -967,7 +1091,7 @@ def mostrar_resultados_guardados(ejecucion: EjecucionRegistrada) -> None:
         default="Gráficos", required=True, key=f"vista-ejecucion-{ejecucion.run_id}",
     )
     if vista == "Gráficos":
-        mostrar_pronosticos(ejecucion)
+        mostrar_pronosticos(ejecucion.resultado)
         mostrar_comparacion(ejecucion.resultado, run_id=ejecucion.run_id, graficos=True)
         return
 
@@ -981,40 +1105,58 @@ def mostrar_resultados_guardados(ejecucion: EjecucionRegistrada) -> None:
     st.dataframe(tabla, hide_index=True, width="stretch", alt=f"Contenido de {archivo}")
 
 
-def mostrar_resultados_individuales() -> None:
-    st.title("Resultados por modelo")
+def mostrar_resultados() -> None:
+    st.title("Resultados de la comparación")
     directorio = RAIZ / RUTA_EJECUCIONES
+    resultado_sesion = st.session_state.get(CLAVE_RESULTADO)
     try:
         ejecuciones = {item.run_id: item for item in listar_ejecuciones(directorio) if item.estado == "complete"}
     except ErrorRegistro as error:
-        st.error(str(error))
-        return
-    if not ejecuciones:
+        st.warning(str(error))
+        ejecuciones = {}
+    etiquetas: dict[str | None, str] = {
+        run_id: etiqueta_ejecucion(resumen, id_completo=True) for run_id, resumen in ejecuciones.items()
+    }
+    if resultado_sesion is not None and st.session_state.get(CLAVE_EJECUCION) not in ejecuciones:
+        etiquetas[None] = "Comparación de esta sesión"
+    if not etiquetas:
         st.info("Ejecuta un experimento para consultar sus resultados aquí.")
         return
 
-    if st.session_state.get(CLAVE_RESULTADOS) not in ejecuciones:
+    if st.session_state.get(CLAVE_RESULTADOS) not in etiquetas:
         st.session_state.pop(CLAVE_RESULTADOS, None)
     run_id = st.selectbox(
-        "Ejecución guardada", tuple(ejecuciones), key=CLAVE_RESULTADOS,
-        format_func=lambda clave: etiqueta_ejecucion(ejecuciones[clave], id_completo=True),
+        "Comparación", tuple(etiquetas), key=CLAVE_RESULTADOS, format_func=etiquetas.__getitem__,
     )
-    try:
-        ejecucion = cargar_ejecucion(run_id, directorio)
-    except ErrorRegistro as error:
-        st.warning(str(error))
+    ejecucion = None
+    resultado = resultado_sesion
+    if run_id is not None:
+        try:
+            ejecucion = cargar_ejecucion(run_id, directorio)
+        except ErrorRegistro as error:
+            st.warning(str(error))
+            return
+        resultado = ejecucion.resultado
+    if resultado is None:
         return
 
-    modelos = {item.modelo.manifiesto.id: item for item in ejecucion.resultado.modelos}
-    identificador = st.selectbox(
-        "Modelo", tuple(modelos), key=f"modelo-resultado-{run_id}",
-        format_func=lambda clave: f"{modelos[clave].modelo.manifiesto.nombre} · {clave}",
-    )
-    st.button(
-        "Ver ejecución en Historial", key=f"historial-desde-resultados-{run_id}",
-        on_click=abrir_ejecucion_en, args=("Historial", CLAVE_HISTORIAL, run_id),
-    )
-    mostrar_aciertos_modelo(ejecucion, modelos[identificador], directorio)
+    configuracion = resultado.configuracion
+    st.caption(f"{configuracion.nombre or 'Serie temporal'} · {configuracion.columna_objetivo} · "
+               f"Corte {fecha_visible(configuracion.corte_utc)} UTC")
+    mostrar_comparacion(resultado, run_id=run_id, graficos=True, tolerancia_pct=resultado.tolerancia_inicial_pct)
+    mostrar_pronosticos(resultado)
+    if ejecucion is not None:
+        st.button(
+            "Ver ejecución en Historial", key=f"historial-desde-resultados-{run_id}",
+            on_click=abrir_ejecucion_en, args=("Historial", CLAVE_HISTORIAL, run_id),
+        )
+        with st.expander("Detalle de un modelo"):
+            modelos = {item.modelo.manifiesto.id: item for item in resultado.modelos}
+            identificador = st.selectbox(
+                "Modelo", tuple(modelos), key=f"modelo-resultado-{run_id}",
+                format_func=lambda clave: f"{modelos[clave].modelo.manifiesto.nombre} · {clave}",
+            )
+            mostrar_aciertos_modelo(ejecucion, modelos[identificador], directorio)
 
 
 def mostrar_aciertos_modelo(
@@ -1032,11 +1174,11 @@ def mostrar_aciertos_modelo(
     except ErrorRegistro as error:
         st.warning(str(error))
         guardado = None
-    tolerancia_inicial = guardado.tolerancia_pct if guardado else TOLERANCIA_INICIAL_PCT
+    tolerancia_inicial = guardado.tolerancia_pct if guardado else ejecucion.resultado.tolerancia_inicial_pct
     izquierda, derecha = st.columns([2, 1], vertical_alignment="bottom")
     with izquierda:
         tolerancia = st.number_input(
-            "Tolerancia de error (%)", min_value=0.0, value=float(tolerancia_inicial), step=0.1,
+            "Margen relativo personalizado (%)", min_value=0.0, value=float(tolerancia_inicial), step=0.1,
             key=f"tolerancia-acierto-{clave}",
             help="Un pronóstico cuenta como acierto si su error absoluto está dentro de este porcentaje "
                  "del valor observado. Si el observado es cero, solo acierta un pronóstico igual a cero.",
@@ -1053,14 +1195,19 @@ def mostrar_aciertos_modelo(
     except ValueError as error:
         st.error(str(error))
         return
-    if guardado and guardado.tolerancia_pct == tolerancia and not guardar:
-        st.caption("Tolerancia guardada para este modelo y ejecución.")
+    if guardado:
+        etiqueta = "Resultado histórico guardado" if guardado.politica != POLITICA_ACIERTO else "Resultado guardado"
+        st.caption(f"{etiqueta} · {guardado.aciertos} de {guardado.total} · "
+                   f"margen del {guardado.tolerancia_pct:g} % · {guardado.politica}")
+        if guardado.politica != POLITICA_ACIERTO:
+            st.caption("El conteo y la tabla siguientes se recalculan con la política decimal.")
 
     acierto, mae, rmse = st.columns(3)
-    acierto.metric("Acierto", f"{aciertos.porcentaje:.1f} %")
+    acierto.metric("Dentro del margen relativo", f"{aciertos.porcentaje:.1f} %".replace(".", ","))
     acierto.caption(f"{aciertos.aciertos} de {aciertos.total} fechas dentro de la tolerancia")
-    mae.metric("MAE", f"{modelo.metricas.mae:,.4f}")
-    rmse.metric("RMSE", f"{modelo.metricas.rmse:,.4f}")
+    unidad = unidad_objetivo(ejecucion.resultado.configuracion)
+    mae.metric("MAE", f"{modelo.metricas.mae:,.4f} {unidad}".strip())
+    rmse.metric("RMSE", f"{modelo.metricas.rmse:,.4f} {unidad}".strip())
 
     tabla = pd.DataFrame({"Observado": observado, "Pronosticado": modelo.pronostico})
     mostrar_grafico_pronosticos(tabla, ejecucion.resultado.configuracion)
@@ -1147,7 +1294,7 @@ def mostrar_historial() -> None:
     st.caption(f"Objetivo: {configuracion.columna_objetivo} · Corte: {corte} UTC · "
                f"{resultado.filas_entrenamiento} observaciones de entrenamiento · Horizonte: {configuracion.horizonte}")
     st.button(
-        "Ver resultados por modelo", key=f"resultados-historial-{run_id}",
+        "Ver resultados de la comparación", key=f"resultados-historial-{run_id}",
         on_click=abrir_ejecucion_en, args=("Resultados", CLAVE_RESULTADOS, run_id),
     )
     if run_id == repetida:
@@ -1176,9 +1323,11 @@ def mostrar_panel() -> None:
         mostrar_experimento()
     with historial:
         mostrar_historial()
+        if historial.open:
+            mostrar_historial_temporal(RAIZ / RUTA_BACKTESTS)
     if resultados.open:
         with resultados:
-            mostrar_resultados_individuales()
+            mostrar_resultados()
 
 
 mostrar_panel()

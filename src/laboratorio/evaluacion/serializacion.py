@@ -10,7 +10,7 @@ import re
 
 import pandas as pd
 
-from laboratorio.evaluacion.configuracion import ConfiguracionExperimento, ConfiguracionOptuna, ModeloConfigurado
+from laboratorio.evaluacion.configuracion import BusquedaTemporal, ConfiguracionExperimento, ConfiguracionOptuna, ModeloConfigurado
 from laboratorio.evaluacion.motor import ResultadoExperimento
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01
 from laboratorio.fuentes.lectura import OpcionesLectura
@@ -28,11 +28,15 @@ def _referencia(configuracion: ConfiguracionExperimento) -> dict[str, str | None
 
 def configuracion_json(configuracion: ConfiguracionExperimento) -> dict:
     datos = asdict(configuracion)
+    if not configuracion.usar_tramo_regular:
+        datos.pop("usar_tramo_regular")
     datos["corte_utc"] = configuracion.corte_utc.isoformat()
     datos["modelos"] = [
         {"manifiesto": manifiesto_json(modelo.manifiesto), "parametros": modelo.parametros,
          **({"ajuste_automatico": True} if modelo.ajuste_automatico else {}),
-         **({"optuna": asdict(modelo.optuna)} if modelo.optuna is not None else {})}
+         **({"optuna": asdict(modelo.optuna)} if modelo.optuna is not None else {}),
+         **({"busqueda_temporal": asdict(modelo.busqueda_temporal)} if modelo.busqueda_temporal is not None else {}),
+         **({"columnas_asignadas": modelo.columnas_asignadas} if modelo.columnas_asignadas else {})}
         for modelo in configuracion.modelos
     ]
     datos["referencia_datos"] = _referencia(configuracion)
@@ -52,15 +56,20 @@ def reconstruir_configuracion(datos: dict) -> ConfiguracionExperimento:
         raise ValueError("El registro debe contener el corte con zona horaria.")
     campos["corte_utc"] = fecha.tz_convert("UTC")
     campos["columnas_contexto"] = tuple(campos["columnas_contexto"])
+    campos["exclusiones"] = tuple(tuple(item) for item in campos.get("exclusiones", ()))
     lectura = dict(campos["opciones_lectura"])
     if lectura["columnas_sin_encabezado"] is not None:
         lectura["columnas_sin_encabezado"] = tuple(lectura["columnas_sin_encabezado"])
     campos["opciones_lectura"] = OpcionesLectura(**lectura)
     campos["modelos"] = tuple(
-        ModeloConfigurado(interpretar_manifiesto(modelo["manifiesto"]),
-                          tuple((nombre, valor) for nombre, valor in modelo["parametros"]),
-                          ajuste_automatico=modelo.get("ajuste_automatico", False),
-                          optuna=ConfiguracionOptuna(**modelo["optuna"]) if "optuna" in modelo else None)
+        ModeloConfigurado(
+            interpretar_manifiesto(modelo["manifiesto"]),
+            tuple((nombre, valor) for nombre, valor in modelo["parametros"]),
+            ajuste_automatico=modelo.get("ajuste_automatico", False),
+            optuna=ConfiguracionOptuna(**modelo["optuna"]) if "optuna" in modelo else None,
+            columnas_asignadas=tuple((campo, columna) for campo, columna in modelo.get("columnas_asignadas", ())),
+            busqueda_temporal=_reconstruir_busqueda(modelo.get("busqueda_temporal")),
+        )
         for modelo in campos["modelos"]
     )
     configuracion = ConfiguracionExperimento(**campos)
@@ -70,10 +79,19 @@ def reconstruir_configuracion(datos: dict) -> ConfiguracionExperimento:
         raise ValueError("El SHA-256 de los datos es inválido.")
     if type(configuracion.horizonte) is not int or configuracion.horizonte < 1:
         raise ValueError("El horizonte registrado debe ser un entero positivo.")
+    if type(configuracion.usar_tramo_regular) is not bool:
+        raise ValueError("La selección del tramo regular debe ser verdadera o falsa.")
     ids = [modelo.manifiesto.id for modelo in configuracion.modelos]
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("El registro debe contener modelos con identificadores únicos.")
     return configuracion
+
+
+def _reconstruir_busqueda(datos: dict | None) -> BusquedaTemporal | None:
+    if datos is None:
+        return None
+    candidatos = tuple(tuple((nombre, valor) for nombre, valor in fila) for fila in datos["candidatos"])
+    return BusquedaTemporal(**{**datos, "candidatos": candidatos})
 
 
 def filas_pronosticos(resultado: ResultadoExperimento) -> Iterator[tuple[str, str, int | float, int | float | None]]:
