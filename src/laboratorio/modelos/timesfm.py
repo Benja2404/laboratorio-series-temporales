@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from hashlib import file_digest
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -15,6 +16,14 @@ SHA256_PESOS = "2f776efe6245e42b24bc4153ffdf61810140210e4bd3b01fb21f7aa779ab6ce8
 LIMITE_PASOS = 16_384
 PARCHE_CONTEXTO = 32
 PARCHE_HORIZONTE = 128
+
+
+def dimensiones_timesfm(filas: int, horizonte: int) -> tuple[int, int]:
+    max_context = ((filas + PARCHE_CONTEXTO - 1) // PARCHE_CONTEXTO) * PARCHE_CONTEXTO
+    max_horizon = ((horizonte + PARCHE_HORIZONTE - 1) // PARCHE_HORIZONTE) * PARCHE_HORIZONTE
+    if max_context + max_horizon > LIMITE_PASOS:
+        raise ValueError("El contexto y el horizonte de TimesFM superan el límite combinado de 16 384 pasos.")
+    return max_context, max_horizon
 
 
 class TimesFM:
@@ -40,10 +49,7 @@ class TimesFM:
         if len(fechas) >= 3 and pd.infer_freq(fechas) is None:
             raise ValueError("TimesFM necesita fechas regulares en el historial y el horizonte de prueba.")
 
-        max_context = ((len(historial) + PARCHE_CONTEXTO - 1) // PARCHE_CONTEXTO) * PARCHE_CONTEXTO
-        max_horizon = ((horizonte + PARCHE_HORIZONTE - 1) // PARCHE_HORIZONTE) * PARCHE_HORIZONTE
-        if max_context + max_horizon > LIMITE_PASOS:
-            raise ValueError("El contexto y el horizonte de TimesFM superan el límite combinado de 16 384 pasos.")
+        max_context, max_horizon = dimensiones_timesfm(len(historial), horizonte)
 
         with np.errstate(over="ignore"):
             valores = historial.to_numpy(dtype=np.float32)
@@ -51,6 +57,7 @@ class TimesFM:
             raise ValueError("TimesFM necesita valores finitos representables en precisión de 32 bits.")
 
         ruta = Path(__file__).resolve().parents[3] / RUTA_PESOS
+        inicio_carga = perf_counter()
         try:
             with ruta.open("rb") as archivo:
                 sha256 = file_digest(archivo, "sha256").hexdigest()
@@ -68,6 +75,13 @@ class TimesFM:
         modelo.model.device = torch.device("cpu")
         modelo.model.device_count = 1
         modelo.load_checkpoint(str(ruta))
+        self.diagnostico_laboratorio = {
+            "contexto_solicitado": int(parametros["ventana_contexto"]),
+            "observaciones_reales": len(historial),
+            "observaciones_truncadas": len(contexto) - len(historial),
+            "contexto_compilado": max_context, "horizonte_compilado": max_horizon,
+            "carga_pesos_segundos": perf_counter() - inicio_carga, "sha256_pesos": SHA256_PESOS,
+        }
         modelo.compile(ForecastConfig(max_context=max_context, max_horizon=max_horizon, normalize_inputs=True))
         puntos, _ = modelo.forecast(horizon=horizonte, inputs=[valores])
         return pd.Series(puntos[0], index=fechas_futuras, name=objetivo, dtype=float)

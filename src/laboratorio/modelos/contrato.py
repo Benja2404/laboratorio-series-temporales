@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Protocol
+from typing import ClassVar, Literal, Protocol
 
 import pandas as pd
 
@@ -13,8 +13,18 @@ type ValorParametro = bool | int | float | str | None
 class EnsayoOptuna:
     numero: int
     rezagos: int
-    mae: float
+    mae: float | None
     mae_por_ventana: tuple[float, ...]
+    estado: Literal["complete", "failed"] = "complete"
+    motivo: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidatoDeepAR:
+    epocas: int
+    rezagos_maximos: int | None
+    mae_por_ventana: tuple[float, ...]
+    diagnostico_por_ventana: tuple[dict, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +33,7 @@ class AjusteValidado:
     mae_validacion: float
     ventanas_utc: tuple[tuple[str, str], ...]
     ensayos_optuna: tuple[EnsayoOptuna, ...] = ()
+    candidatos_deepar: tuple[CandidatoDeepAR, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

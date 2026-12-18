@@ -9,18 +9,32 @@ import pandas as pd
 
 from laboratorio.evaluacion.metricas import calcular_metricas
 from laboratorio.modelos.aleatoriedad import usar_semilla
-from laboratorio.modelos.contrato import AjusteValidado, CapacidadesModelo, ValorParametro
+from laboratorio.modelos.contrato import AjusteValidado, CandidatoDeepAR, CapacidadesModelo, ValorParametro
 
 
 _CANDIDATOS = ((3, None), (15, None), (30, None), (30, 7))
 
 
-def ventanas_de_validacion_deepar(filas: int, horizonte: int) -> int:
-    """Reserva hasta dos horizontes consecutivos dentro del historial disponible."""
+def _minimo_ajuste(horizonte: int) -> int:
     if horizonte < 1:
         raise ValueError("El horizonte debe ser un entero positivo.")
-    minimo_ajuste = max(3, horizonte + 1)
-    return max(0, min(2, (filas - minimo_ajuste) // horizonte))
+    return max(3, horizonte + 1)
+
+
+def ventanas_de_validacion_deepar(filas: int, horizonte: int) -> int:
+    """Reserva hasta dos horizontes consecutivos dentro del historial disponible."""
+    return max(0, min(2, (filas - _minimo_ajuste(horizonte)) // horizonte))
+
+
+def validar_historial_deepar(filas: int, horizonte: int, *, automatico: bool = False) -> None:
+    minimo = _minimo_ajuste(horizonte) + (horizonte if automatico else 0)
+    if filas < minimo:
+        modo = "automático" if automatico else "manual"
+        raise ValueError(
+            f"El ajuste {modo} de DeepAR requiere al menos {minimo} observaciones de entrenamiento "
+            f"para un horizonte de {horizonte}. La ventana actual tiene {filas}. "
+            "Reduce el horizonte o elige un corte con más historial."
+        )
 
 
 class DeepAR:
@@ -37,7 +51,9 @@ class DeepAR:
         horizonte: int,
         rezagos: int | None = None,
     ) -> None:
+        validar_historial_deepar(len(entrenamiento), horizonte)
         from gluonts.dataset.common import ListDataset
+        from gluonts.time_feature import get_lags_for_frequency
 
         try:
             from gluonts.torch import DeepAREstimator
@@ -46,8 +62,6 @@ class DeepAR:
                 raise ValueError("PyTorch no pudo cargar una DLL. Verifica el redistribuible de Visual C++ x64.") from error
             raise
 
-        if len(entrenamiento) < max(3, horizonte + 1):
-            raise ValueError("DeepAR necesita al menos tres observaciones y un historial mayor que el horizonte.")
         indice = entrenamiento.index.tz_convert("UTC").tz_localize(None)
         frecuencia = pd.infer_freq(indice)
         if frecuencia is None:
@@ -63,12 +77,16 @@ class DeepAR:
 
         datos = ListDataset([{"start": periodos[0], "target": valores}], freq=periodos.freqstr)
         semilla = int(parametros["semilla"])
+        if rezagos is None:
+            rezagos = int(parametros.get("rezagos_maximos") or 0) or None
+        rezagos_configurados = list(range(1, rezagos + 1)) if rezagos is not None else None
         with usar_semilla(semilla), TemporaryDirectory(prefix="laboratorio-deepar-") as carpeta:
             estimador = DeepAREstimator(
                 freq=periodos.freqstr,
                 prediction_length=horizonte,
+                context_length=horizonte * int(parametros["contexto_h"]) if "contexto_h" in parametros else None,
                 hidden_size=int(parametros["neuronas"]),
-                lags_seq=list(range(1, rezagos + 1)) if rezagos is not None else None,
+                lags_seq=rezagos_configurados,
                 num_batches_per_epoch=10,
                 trainer_kwargs={
                     "accelerator": "cpu",
@@ -82,6 +100,14 @@ class DeepAR:
                 },
             )
             self.predictor = estimador.train(datos).to("cpu")
+        rezagos_reales = rezagos_configurados or get_lags_for_frequency(freq_str=periodos.freqstr)
+        pasado = estimador.context_length + max(rezagos_reales) - 1
+        self.diagnostico_laboratorio = {
+            "rezagos": [int(lag) for lag in rezagos_reales], "contexto": estimador.context_length,
+            "pasado_esperado": pasado, "relleno_minimo_al_pronosticar": max(0, pasado - len(entrenamiento)),
+            "fraccion_relleno_minimo": max(0, pasado - len(entrenamiento)) / pasado,
+            "lotes_por_epoca": estimador.num_batches_per_epoch, "batch_size": estimador.batch_size, "semilla": semilla,
+        }
         self.datos = datos
         self.frecuencia = frecuencia
         self.ultimo_periodo = periodos[-1]
@@ -90,10 +116,8 @@ class DeepAR:
     def fit_automatico(
         self, entrenamiento: pd.DataFrame, *, objetivo: str, parametros: Mapping[str, ValorParametro], horizonte: int,
     ) -> AjusteValidado:
+        validar_historial_deepar(len(entrenamiento), horizonte, automatico=True)
         cantidad = ventanas_de_validacion_deepar(len(entrenamiento), horizonte)
-        if not cantidad:
-            minimo = max(3, horizonte + 1) + horizonte
-            raise ValueError(f"El ajuste automático de DeepAR necesita al menos {minimo} observaciones de entrenamiento.")
 
         primer_inicio = len(entrenamiento) - cantidad * horizonte
         ventanas = [
@@ -102,22 +126,25 @@ class DeepAR:
         ]
         resultados = []
         for epocas, rezagos in _CANDIDATOS:
-            candidato = {**parametros, "epocas": epocas}
+            candidato = {**parametros, "epocas": epocas, "rezagos_maximos": rezagos}
             errores = []
+            diagnosticos = []
             for historial, observado in ventanas:
                 prueba = DeepAR()
                 prueba.fit(historial, objetivo=objetivo, parametros=candidato, horizonte=horizonte, rezagos=rezagos)
                 pronostico = prueba.predict(historial, objetivo=objetivo, fechas_futuras=observado.index, parametros=candidato)
                 errores.append(calcular_metricas(observado, pronostico).mae)
-            resultados.append((mean(errores), epocas, rezagos))
+                diagnosticos.append(prueba.diagnostico_laboratorio)
+            resultados.append(CandidatoDeepAR(epocas, rezagos, tuple(errores), tuple(diagnosticos)))
 
-        mae, epocas, rezagos = min(resultados, key=lambda candidato: candidato[0])
-        efectivos = {**parametros, "epocas": epocas}
-        self.fit(entrenamiento, objetivo=objetivo, parametros=efectivos, horizonte=horizonte, rezagos=rezagos)
+        ganador = min(resultados, key=lambda candidato: mean(candidato.mae_por_ventana))
+        efectivos = {**parametros, "epocas": ganador.epocas, "rezagos_maximos": ganador.rezagos_maximos}
+        self.fit(entrenamiento, objetivo=objetivo, parametros=efectivos, horizonte=horizonte)
         return AjusteValidado(
-            tuple({**efectivos, "rezagos_maximos": rezagos}.items()),
-            mae,
+            tuple(efectivos.items()),
+            mean(ganador.mae_por_ventana),
             tuple((validacion.index[0].isoformat(), validacion.index[-1].isoformat()) for _, validacion in ventanas),
+            candidatos_deepar=tuple(resultados),
         )
 
     def predict(
@@ -139,4 +166,9 @@ class DeepAR:
             pronostico = next(self.predictor.predict(self.datos))
         if pronostico.start_date != self.ultimo_periodo + 1:
             raise ValueError("DeepAR generó el pronóstico para un origen distinto al esperado.")
-        return pd.Series(pronostico.quantile("0.5"), index=fechas_futuras, name=objetivo, dtype=float)
+        self.diagnostico_laboratorio["cuantiles"] = {
+            nivel: np.asarray(pronostico.quantile(nivel), dtype=float).tolist()
+            for nivel in ("0.1", "0.5", "0.9")
+        }
+        return pd.Series(self.diagnostico_laboratorio["cuantiles"]["0.5"],
+                         index=fechas_futuras, name=objetivo, dtype=float)

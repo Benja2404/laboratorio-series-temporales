@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 
 from laboratorio.fuentes.preparacion import (
     construir_rezagos,
+    frecuencia_inferida,
     validar_indice_temporal,
     validar_objetivo_numerico,
 )
@@ -33,6 +34,41 @@ class Naive:
             raise ValueError("Naive no usa parámetros ajustables.")
         historial = _preparar_pronostico(contexto, objetivo, fechas_futuras, exogenas_futuras)
         return pd.Series(historial.iat[-1], index=fechas_futuras, name=objetivo, dtype=historial.dtype)
+
+
+class NaiveEstacional:
+    capacidades = CapacidadesModelo(fit_required=False)
+
+    def predict(
+        self, contexto: pd.DataFrame, *, objetivo: str, fechas_futuras: pd.DatetimeIndex,
+        parametros: Mapping[str, ValorParametro], exogenas_futuras: pd.DataFrame | None = None,
+    ) -> pd.Series:
+        historial = _preparar_pronostico(contexto, objetivo, fechas_futuras, exogenas_futuras)
+        periodo = parametros.get("periodo")
+        if type(periodo) is not int or periodo < 2 or len(historial) < 2 * periodo:
+            raise ValueError("Naive estacional requiere un período de al menos dos y dos ciclos completos.")
+        eje = historial.index.append(fechas_futuras)
+        if frecuencia_inferida(eje) is None:
+            raise ValueError("Naive estacional exige un calendario regular.")
+        ciclo = historial.iloc[-periodo:].tolist()
+        return pd.Series([ciclo[h % periodo] for h in range(len(fechas_futuras))],
+                         index=fechas_futuras, name=objetivo, dtype=historial.dtype)
+
+
+class Deriva:
+    capacidades = CapacidadesModelo(fit_required=False)
+
+    def predict(
+        self, contexto: pd.DataFrame, *, objetivo: str, fechas_futuras: pd.DatetimeIndex,
+        parametros: Mapping[str, ValorParametro], exogenas_futuras: pd.DataFrame | None = None,
+    ) -> pd.Series:
+        historial = _preparar_pronostico(contexto, objetivo, fechas_futuras, exogenas_futuras)
+        if parametros or len(historial) < 2:
+            raise ValueError("Deriva usa al menos dos observaciones y no tiene parámetros.")
+        anterior, ultimo = historial.iloc[[0, -1]].tolist()
+        pendiente = (ultimo - anterior) / (len(historial) - 1)
+        return pd.Series([ultimo + h * pendiente for h in range(1, len(fechas_futuras) + 1)],
+                         index=fechas_futuras, name=objetivo)
 
 
 @dataclass(frozen=True, slots=True)

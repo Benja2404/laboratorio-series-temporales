@@ -5,12 +5,14 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from inspect import Parameter, isabstract, signature
+from tempfile import TemporaryDirectory
 from types import UnionType
 from typing import Literal, Union, get_args, get_origin, get_type_hints
 
 import pandas as pd
 
 from laboratorio.modelos.contrato import CapacidadesModelo, ValorParametro
+from laboratorio.modelos.aleatoriedad import usar_semilla
 from laboratorio.modelos.manifiesto import ErrorManifiesto, ManifiestoModelo, OrigenBiblioteca, ParametroModelo
 
 
@@ -179,6 +181,20 @@ def _serie_darts(entrenamiento: pd.DataFrame, objetivo: str):
 class _PronosticoDarts:
     capacidades = CapacidadesModelo(fit_required=True, dependencias=("darts",))
 
+    @property
+    def diagnostico_laboratorio(self) -> dict:
+        ajuste = getattr(self.modelo, "model", None)
+        retorno = getattr(ajuste, "mle_retvals", None)
+        if retorno is None:
+            return {}
+        if not hasattr(retorno, "get"):
+            return {}
+        convergio = retorno.get("converged", retorno.get("success"))
+        if convergio is None:
+            return {}
+        return {"convergencia": bool(convergio),
+                "avisos": [] if convergio else ["El optimizador estadístico no declaró convergencia."]}
+
     def predict(
         self,
         contexto: pd.DataFrame,
@@ -205,6 +221,47 @@ class SuavizamientoExponencial(_PronosticoDarts):
         serie = _serie_darts(entrenamiento, objetivo)
         tendencia = ModelMode.ADDITIVE if parametros["tendencia"] else ModelMode.NONE
         self.modelo = ExponentialSmoothing(trend=tendencia, seasonal=SeasonalityMode.NONE).fit(serie)
+
+
+class RecurrenteDarts(_PronosticoDarts):
+    capacidades = CapacidadesModelo(fit_required=True, dependencias=("darts", "torch", "lightning"))
+
+    @staticmethod
+    def minimo_historial(parametros, horizonte):
+        entrada, entrenamiento = int(parametros["entrada"]), int(parametros["longitud_entrenamiento"])
+        if entrenamiento < entrada:
+            raise ValueError("Darts requiere longitud de entrenamiento mayor o igual a la ventana de entrada.")
+        return entrenamiento + 1
+
+    def fit(self, entrenamiento, *, objetivo, parametros):
+        from darts.models import RNNModel
+
+        minimo = self.minimo_historial(parametros, 1)
+        if len(entrenamiento) < minimo:
+            raise ValueError(f"La red recurrente requiere al menos {minimo} observaciones.")
+        serie = _serie_darts(entrenamiento, objetivo)
+        semilla = int(parametros["semilla"])
+        with usar_semilla(semilla), TemporaryDirectory(prefix="laboratorio-recurrente-") as carpeta:
+            self.modelo = RNNModel(
+                model=str(parametros["celda"]), hidden_dim=int(parametros["unidades"]),
+                n_rnn_layers=int(parametros["capas"]), input_chunk_length=int(parametros["entrada"]),
+                training_length=int(parametros["longitud_entrenamiento"]), n_epochs=int(parametros["epocas"]),
+                batch_size=int(parametros["lote"]), optimizer_kwargs={"lr": float(parametros["tasa"])},
+                random_state=semilla, work_dir=carpeta, save_checkpoints=False, force_reset=True,
+                pl_trainer_kwargs={"accelerator": "cpu", "devices": 1, "deterministic": True, "logger": False,
+                                   "enable_progress_bar": False, "enable_model_summary": False},
+            )
+            self.modelo.fit(serie, verbose=False)
+
+    @property
+    def diagnostico_laboratorio(self) -> dict:
+        parametros = self.modelo.model_params
+        return {
+            "celda": parametros["model"], "entrada": self.modelo.input_chunk_length,
+            "longitud_entrenamiento": self.modelo.training_length, "epocas": self.modelo.n_epochs,
+            "lote": self.modelo.batch_size, "tasa": parametros["optimizer_kwargs"]["lr"],
+            "semilla": parametros["random_state"], "estrategia": "recursiva Darts con salida de un paso",
+        }
 
 
 @lru_cache(maxsize=64)
