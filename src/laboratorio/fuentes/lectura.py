@@ -1,7 +1,7 @@
 """Lectores tabulares y metadatos del archivo recibido."""
 
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from csv import Error as ErrorCSV, reader
 from dataclasses import dataclass
 from hashlib import sha256
@@ -53,8 +53,9 @@ def detectar_codificacion(contenido: bytes) -> str:
 
 def detectar_separador(
     contenido: bytes, separadores: Iterable[str], *, codificacion: str = "utf-8-sig",
+    criterio_empate: Callable[[pd.DataFrame], bool] | None = None,
 ) -> str:
-    """Busca un único separador que produzca varias columnas consistentes en la muestra."""
+    """Busca un separador consistente y aplica el criterio solo si hay varios candidatos."""
     if not contenido:
         raise ErrorLectura("El archivo está vacío.")
 
@@ -70,13 +71,17 @@ def detectar_separador(
             continue
 
         if filas and len(filas[0]) > 1 and all(len(fila) == len(filas[0]) for fila in filas):
-            candidatos.append(separador)
+            candidatos.append((separador, filas))
 
     if not candidatos:
         raise ErrorLectura("No se pudo detectar el separador. Revisa la estructura o elígelo en Formato del archivo.")
-    if len(candidatos) > 1:
-        raise ErrorLectura("Más de un separador coincide con el archivo. Elige el correcto en Formato del archivo.")
-    return candidatos[0]
+    if len(candidatos) == 1:
+        return candidatos[0][0]
+    if criterio_empate is not None:
+        preferidos = [separador for separador, filas in candidatos if criterio_empate(pd.DataFrame(filas))]
+        if len(preferidos) == 1:
+            return preferidos[0]
+    raise ErrorLectura("Más de un separador coincide con el archivo. Elige el correcto en Formato del archivo.")
 
 
 def muestrear_delimitado(contenido: bytes, separador: str, codificacion: str) -> pd.DataFrame:
@@ -134,15 +139,6 @@ def leer_tabla(
     if tabla.empty:
         raise ErrorLectura("La tabla debe contener al menos una fila de datos.")
     return LecturaTabla(tabla, formato, sha256(contenido).hexdigest(), opciones, nombre)
-
-
-def listar_hojas_excel(contenido: bytes) -> tuple[str, ...]:
-    """Devuelve las hojas del XLSX sin cargar sus tablas."""
-    try:
-        with pd.ExcelFile(BytesIO(contenido), engine="openpyxl") as libro:
-            return tuple(libro.sheet_names)
-    except (ValueError, LookupError, BadZipFile, InvalidFileException, ParseError) as error:
-        raise ErrorLectura(f"No se pudo abrir el libro XLSX. {error}") from error
 
 
 def _leer_delimitado(contenido: bytes, opciones: OpcionesLectura) -> pd.DataFrame:

@@ -79,11 +79,16 @@ def tiene_encabezado(muestra: pd.DataFrame) -> bool:
     return not any(columna not in fechas and columna_numerica(primera[columna]) for columna in primera)
 
 
+def contiene_serie_temporal(muestra: pd.DataFrame) -> bool:
+    """Comprueba si la muestra tiene una columna de fechas y otra numérica."""
+    datos = muestra.iloc[1:] if tiene_encabezado(muestra) else muestra
+    fechas = {columna for columna in datos if formatos_fecha_probables(datos[columna])}
+    return bool(fechas) and any(columna not in fechas and columna_numerica(datos[columna]) for columna in datos)
+
+
 def primera_hoja_de_serie(hojas: dict[str, pd.DataFrame]) -> str:
     """Prioriza la primera hoja con una columna temporal y otra numérica."""
     for nombre, muestra in hojas.items():
-        datos = muestra.iloc[1:] if tiene_encabezado(muestra) else muestra
-        fechas = {columna for columna in datos if formatos_fecha_probables(datos[columna])}
-        if fechas and any(columna not in fechas and columna_numerica(datos[columna]) for columna in datos):
+        if contiene_serie_temporal(muestra):
             return nombre
     return next(iter(hojas))

@@ -1,9 +1,18 @@
 """Partición temporal y rezagos construidos a partir del entrenamiento."""
 
 from dataclasses import dataclass
+from warnings import catch_warnings, filterwarnings
 
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_complex_dtype, is_integer_dtype, is_numeric_dtype
+
+
+def frecuencia_inferida(fechas: pd.DatetimeIndex) -> str | None:
+    """Normaliza la frecuencia entre las versiones de pandas de ambos perfiles."""
+    with catch_warnings():
+        filterwarnings("ignore", message="A future version of pandas will return a BaseOffset.*")
+        frecuencia = fechas.inferred_freq
+    return getattr(frecuencia, "freqstr", frecuencia)
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_complex_dtype
 
+from laboratorio.fuentes.preparacion import frecuencia_inferida
+
 type UnidadFecha = Literal["s", "ms", "us", "ns"]
 
 
@@ -25,6 +27,7 @@ class ValidacionSerie:
     incidencias: tuple[Incidencia, ...] = ()
     reordenada: bool = False
     calendario_verificado: bool = False
+    filas_omitidas: int = 0
 
 
 def validar_serie(
@@ -36,6 +39,7 @@ def validar_serie(
     unidad_fecha: UnidadFecha | None = None,
     zona_horaria: str = "UTC",
     calendario: pd.DatetimeIndex | None = None,
+    usar_tramo_regular: bool = False,
 ) -> ValidacionSerie:
     """Devuelve una copia ordenada en UTC si el esquema y el calendario son válidos."""
     if tabla.empty:
@@ -76,17 +80,47 @@ def validar_serie(
         incidencias.extend(_validar_calendario(fechas_presentes, calendario))
 
     errores = tuple(incidencia for incidencia in incidencias if incidencia.cantidad)
-    if errores:
+    recuperable = usar_tramo_regular and calendario is None and all(e.codigo == "objetivo_invalido" for e in errores)
+    if errores and not recuperable:
         return ValidacionSerie(None, len(tabla), errores, calendario_verificado=calendario is not None)
 
     ordenada = tabla.copy()
     ordenada[columna_fecha] = fechas
     ordenada[columna_objetivo] = objetivo
     reordenada = not fechas.is_monotonic_increasing
-    ordenada = ordenada.sort_values(columna_fecha, ignore_index=True)
+    orden = fechas.argsort()
+    ordenada = ordenada.iloc[orden].reset_index(drop=True)
+    if recuperable:
+        tramo = _tramo_regular_reciente(pd.DatetimeIndex(ordenada[columna_fecha]), ~objetivo_invalido.iloc[orden])
+        if tramo is None:
+            return ValidacionSerie(None, len(tabla), (*errores, Incidencia(
+                "tramo_regular_insuficiente", "Se necesitan al menos tres mediciones consecutivas con frecuencia regular.", 1,
+            )))
+        ordenada = ordenada.iloc[tramo].reset_index(drop=True)
     return ValidacionSerie(
         ordenada, len(tabla), reordenada=reordenada, calendario_verificado=calendario is not None,
+        filas_omitidas=len(tabla) - len(ordenada),
     )
+
+
+def _tramo_regular_reciente(fechas: pd.DatetimeIndex, objetivo_valido: pd.Series) -> slice | None:
+    validos = objetivo_valido.to_numpy(dtype=bool, na_value=False)
+    posiciones = validos.nonzero()[0]
+    if len(posiciones) < 3:
+        return None
+    fin = int(posiciones[-1]) + 1
+    frecuencia = frecuencia_inferida(fechas)
+    if frecuencia is None:
+        # Usa una ventana reciente si el calendario completo contiene huecos.
+        frecuencia = next((f for n in (32, 8, 3) if (f := frecuencia_inferida(fechas[max(0, fin - n):fin]))), None)
+    if frecuencia is None:
+        return None
+
+    paso = pd.tseries.frequencies.to_offset(frecuencia)
+    inicio = fin - 1
+    while inicio > 0 and validos[inicio - 1] and fechas[inicio] - paso == fechas[inicio - 1]:
+        inicio -= 1
+    return slice(inicio, fin) if fin - inicio >= 3 else None
 
 
 def convertir_fechas(
