@@ -1,7 +1,7 @@
 """Registro local de ejecuciones y repetición con verificación de datos."""
 
 from csv import Error as ErrorCSV
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
@@ -9,7 +9,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
-from laboratorio.evaluacion.metricas import MetricasPronostico, calcular_aciertos, validar_tolerancia_porcentual
+from laboratorio.evaluacion.metricas import (
+    POLITICA_ACIERTO, POLITICA_ACIERTO_HISTORICA, TOLERANCIA_HISTORICA_PCT,
+    MetricasPronostico, calcular_aciertos, validar_tolerancia_porcentual,
+)
 from laboratorio.evaluacion.motor import ResultadoExperimento, ResultadoModelo, TiemposModelo, ejecutar_experimento
 from laboratorio.evaluacion.serializacion import (
     configuracion_json, pronosticos_csv, reconstruir_configuracion, reconstruir_series,
@@ -17,11 +20,11 @@ from laboratorio.evaluacion.serializacion import (
 from laboratorio.evaluacion.trazabilidad import EntornoEjecucion, capturar_entorno, diferencias_entorno
 from laboratorio.fuentes.binance import RUTA_BTCUSDT_T01, leer_btcusdt_t01
 from laboratorio.fuentes.lectura import leer_tabla
-from laboratorio.modelos.catalogo import cargar_catalogo
-from laboratorio.modelos.contrato import AjusteValidado, EnsayoOptuna
+from laboratorio.modelos.catalogo import CatalogoModelos, cargar_catalogo
+from laboratorio.modelos.contrato import AjusteValidado, CandidatoDeepAR, EnsayoOptuna
 
 RUTA_EJECUCIONES = Path("data/ejecuciones")
-VERSION_ESQUEMA = 1
+VERSION_ESQUEMA = 2
 ARTEFACTOS = ("config.json", "environment.json", "predictions.csv", "results.json")
 
 
@@ -53,6 +56,7 @@ class ResultadoAciertoGuardado:
     tolerancia_pct: float
     aciertos: int
     total: int
+    politica: str = POLITICA_ACIERTO
 
 
 def guardar_resultado_acierto(
@@ -66,7 +70,7 @@ def guardar_resultado_acierto(
     informe = ResultadoAciertoGuardado(ejecucion.run_id, modelo_id, tolerancia, aciertos.aciertos, aciertos.total)
     ruta = _ruta_resultado_acierto(directorio, ejecucion.run_id, modelo_id)
     try:
-        _publicar_json_atomico(ruta, {"schema_version": 1, **asdict(informe)})
+        _publicar_json_atomico(ruta, {"schema_version": 2, **asdict(informe)})
     except OSError as error:
         raise ErrorRegistro("No se pudo guardar el resultado de acierto para esta ejecución.") from error
     return informe
@@ -77,8 +81,12 @@ def cargar_resultado_acierto(run_id: str, modelo_id: str, directorio: Path) -> R
     try:
         datos = _leer_json(ruta.read_bytes())
         version = datos.pop("schema_version")
-        if type(version) is not int or version != 1:
+        if type(version) is not int or version not in {1, 2}:
             raise ValueError("Versión de resultado incompatible.")
+        if version == 1:
+            datos["politica"] = POLITICA_ACIERTO_HISTORICA
+        elif datos["politica"] != POLITICA_ACIERTO:
+            raise ValueError("Política de acierto incompatible.")
         informe = ResultadoAciertoGuardado(**datos)
         if (informe.run_id, informe.modelo_id) != (run_id, modelo_id):
             raise ValueError("El resultado no pertenece a la ejecución y al modelo seleccionados.")
@@ -205,11 +213,14 @@ def _publicar_json_atomico(destino: Path, datos: dict) -> None:
 
 def _resultados_json(resultado: ResultadoExperimento) -> dict:
     return {
+        "politica_acierto": resultado.politica_acierto,
+        "tolerancia_inicial_pct": resultado.tolerancia_inicial_pct,
         "filas_entrenamiento": resultado.filas_entrenamiento,
         "preparacion_datos_segundos": resultado.preparacion_datos_segundos,
         "modelos": [
             {"id": modelo.modelo.manifiesto.id, "estado": modelo.estado, "motivo": modelo.motivo,
              "metricas": asdict(modelo.metricas) if modelo.metricas else None, "tiempos": asdict(modelo.tiempos),
+             "diagnostico": modelo.diagnostico, "ensayos_fallidos": [asdict(e) for e in modelo.ensayos_fallidos],
              **({"ajuste_validado": asdict(modelo.ajuste_validado)} if modelo.ajuste_validado else {})}
             for modelo in resultado.modelos
         ],
@@ -239,7 +250,7 @@ def _leer_json(contenido: bytes) -> dict:
 def _leer_manifiesto(carpeta: Path) -> dict:
     manifiesto = _leer_json((carpeta / "manifest.json").read_bytes())
     version = manifiesto["schema_version"]
-    if manifiesto["run_id"] != carpeta.name or type(version) is not int or version != VERSION_ESQUEMA:
+    if manifiesto["run_id"] != carpeta.name or type(version) is not int or version not in {1, VERSION_ESQUEMA}:
         raise ErrorRegistro("El identificador o la versión de esquema del registro es incompatible.")
     return manifiesto
 
@@ -278,6 +289,13 @@ def cargar_ejecucion(run_id: str, directorio: Path) -> EjecucionRegistrada:
         raise ErrorRegistro("El registro está dañado o no cumple el esquema de la ejecución.") from error
 
 
+def _reconstruir_ensayos(datos: list[dict] | tuple) -> tuple[EnsayoOptuna, ...]:
+    return tuple(EnsayoOptuna(
+        ensayo["numero"], ensayo["rezagos"], ensayo["mae"], tuple(ensayo["mae_por_ventana"]),
+        ensayo.get("estado", "complete"), ensayo.get("motivo"),
+    ) for ensayo in datos)
+
+
 def _cargar_resultado(artefactos: dict[str, bytes], entorno: EntornoEjecucion) -> ResultadoExperimento:
     configuracion = reconstruir_configuracion(_leer_json(artefactos["config.json"]))
     observado, pronosticos = reconstruir_series(artefactos["predictions.csv"], configuracion)
@@ -294,13 +312,12 @@ def _cargar_resultado(artefactos: dict[str, bytes], entorno: EntornoEjecucion) -
         if (pronostico is not None, metricas is not None) != (estado == "success", estado == "success"):
             raise ValueError("Los pronósticos y métricas no coinciden con el estado del modelo.")
         ajuste = fila.get("ajuste_validado")
-        ajuste_esperado = estado == "success" and (modelo.ajuste_automatico or modelo.optuna is not None)
+        ajuste_esperado = estado == "success" and (
+            modelo.ajuste_automatico or modelo.optuna is not None or modelo.busqueda_temporal is not None
+        )
         if (ajuste is not None) != ajuste_esperado:
             raise ValueError("El ajuste automático registrado no coincide con el estado del modelo.")
-        ensayos = tuple(
-            EnsayoOptuna(ensayo["numero"], ensayo["rezagos"], ensayo["mae"], tuple(ensayo["mae_por_ventana"]))
-            for ensayo in ajuste.get("ensayos_optuna", ())
-        ) if ajuste is not None else ()
+        ensayos = _reconstruir_ensayos(ajuste.get("ensayos_optuna", ())) if ajuste is not None else ()
         if bool(ensayos) != (estado == "success" and modelo.optuna is not None):
             raise ValueError("Los ensayos de Optuna no coinciden con la configuración registrada.")
         validado = AjusteValidado(
@@ -308,13 +325,22 @@ def _cargar_resultado(artefactos: dict[str, bytes], entorno: EntornoEjecucion) -
             ajuste["mae_validacion"],
             tuple((inicio, fin) for inicio, fin in ajuste["ventanas_utc"]),
             ensayos,
+            tuple(CandidatoDeepAR(
+                candidato["epocas"], candidato["rezagos_maximos"], tuple(candidato["mae_por_ventana"]),
+                tuple(candidato["diagnostico_por_ventana"]),
+            ) for candidato in ajuste.get("candidatos_deepar", ())),
         ) if ajuste is not None else None
         modelos.append(ResultadoModelo(
             modelo, estado, TiemposModelo(**fila["tiempos"]), pronostico, metricas, fila["motivo"], validado,
+            fila.get("diagnostico", {}), _reconstruir_ensayos(fila.get("ensayos_fallidos", ())),
         ))
     return ResultadoExperimento(
         configuracion=configuracion, observado=observado, modelos=tuple(modelos),
         filas_entrenamiento=datos["filas_entrenamiento"], preparacion_datos_segundos=datos["preparacion_datos_segundos"],
+        politica_acierto=datos.get("politica_acierto"),
+        tolerancia_inicial_pct=validar_tolerancia_porcentual(
+            datos.get("tolerancia_inicial_pct", TOLERANCIA_HISTORICA_PCT),
+        ),
         sistema_operativo=entorno.sistema_operativo, arquitectura=entorno.arquitectura,
         procesador=entorno.procesador, dispositivo=entorno.dispositivo,
     )
@@ -322,6 +348,7 @@ def _cargar_resultado(artefactos: dict[str, bytes], entorno: EntornoEjecucion) -
 
 def repetir_ejecucion(
     run_id: str, directorio: Path, *, raiz_proyecto: Path, archivo_original: bytes | None = None,
+    catalogo: CatalogoModelos | None = None,
 ) -> EjecucionRegistrada:
     """Verifica los originales y llama al mismo motor antes de registrar la nueva corrida."""
     anterior = cargar_ejecucion(run_id, directorio)
@@ -336,8 +363,19 @@ def repetir_ejecucion(
                 raise ErrorRegistro("El archivo adjunto no coincide con el SHA-256 del original.")
             lectura = leer_tabla(archivo_original, configuracion.formato, configuracion.opciones_lectura,
                                  nombre=configuracion.nombre)
-        catalogo = cargar_catalogo(raiz_proyecto / "configuraciones" / "modelos")
-        resultado = ejecutar_experimento(configuracion, lectura, catalogo)
+        if catalogo is None:
+            ruta_catalogo = raiz_proyecto / "configuraciones" / "modelos"
+            catalogo = cargar_catalogo(ruta_catalogo)
+            ids_archivados = {m.manifiesto.id for m in configuracion.modelos}
+            ids_activos = {m.manifiesto.id for m in catalogo.modelos}
+            faltantes = ids_archivados - ids_activos
+            ruta_historicos = ruta_catalogo / "historicos"
+            if faltantes and ruta_historicos.is_dir():
+                historicos = cargar_catalogo(ruta_historicos)
+                modelos = tuple(m for m in historicos.modelos if m.manifiesto.id in faltantes)
+                catalogo = replace(catalogo, modelos=(*catalogo.modelos, *modelos))
+        resultado = replace(ejecutar_experimento(configuracion, lectura, catalogo),
+                            tolerancia_inicial_pct=anterior.resultado.tolerancia_inicial_pct)
     except ErrorRegistro:
         raise
     except (OSError, ValueError) as error:
